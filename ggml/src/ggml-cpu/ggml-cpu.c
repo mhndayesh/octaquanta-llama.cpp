@@ -2320,6 +2320,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_odce8_moe_router(params, tensor);
             } break;
+        case GGML_OP_ODCE8_RHT_INV_ADD_HSVD:
+            {
+                ggml_compute_forward_odce8_rht_inv_add_hsvd(params, tensor);
+            } break;
         case GGML_OP_TOP_K_MASK:
             {
                 ggml_compute_forward_top_k_mask(params, tensor);
@@ -2512,6 +2516,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_ODCE8_MOE_GATE_UP:
         case GGML_OP_ODCE8_MOE_DOWN_ACCUM:
         case GGML_OP_ODCE8_MOE_ROUTER:
+        case GGML_OP_ODCE8_RHT_INV_ADD_HSVD:
             {
                 n_tasks = n_threads;
             } break;

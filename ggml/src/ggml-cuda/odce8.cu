@@ -618,6 +618,247 @@ void ggml_cuda_op_odce8_rht(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 }
 
 // =========================================================================
+// Kernel 3b: Super-Fused RHT_inv + H-SVD (core_a @ hb) Add
+// Replaces 3 launches (RHT_inv + MUL_MAT[f16] + ADD) with 1 launch!
+// 100% portable CUDA/HIP for decode (T <= 8) and non-RDNA4 prefill fallback.
+// =========================================================================
+
+static __global__ void k_odce8_rht_inv_add_hsvd(
+        const float  * __restrict__ y_rot,
+        const int8_t * __restrict__ signs,
+        const half   * __restrict__ core_a,
+        const float  * __restrict__ hb,
+        float        * __restrict__ out,
+        int M, int r, int m_fac, int p2) {
+    extern __shared__ float smem[];
+    float * sh = smem;
+    float * sh_hb = smem + M;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int64_t row = blockIdx.x;
+    const float * xb = y_rot + row * M;
+    const float * hrow = hb + row * r;
+    float * ob = out + row * M;
+    const float inv_sqrt_p2 = rsqrtf((float) p2);
+
+    for (int j = tid; j < r; j += blockDim.x) {
+        sh_hb[j] = hrow[j];
+    }
+
+    int step_start = 1;
+    int step_shift = 0;
+
+    if (m_fac == 1 && (p2 & 31) == 0) {
+        for (int i = tid; i < p2; i += blockDim.x) {
+            sh[i] = odce8_warp_fwht32(xb[i], lane);
+        }
+        step_start = 32;
+        step_shift = 5;
+        __syncthreads();
+    } else {
+        for (int i = tid; i < M; i += blockDim.x) {
+            sh[i] = xb[i];
+        }
+        __syncthreads();
+
+        if (m_fac == 3) {
+            const float c00 = 0.5773502691896258f;
+            const float c10 = 0.7071067811865475f;
+            const float c20 = 0.4082482904638630f;
+            const float c21 = -0.8164965809277260f;
+            for (int j = tid; j < p2; j += blockDim.x) {
+                float y0 = sh[j], y1 = sh[p2 + j], y2 = sh[2 * p2 + j];
+                sh[j]          = c00 * y0 + c10 * y1 + c20 * y2;
+                sh[p2 + j]     = c00 * y0            + c21 * y2;
+                sh[2 * p2 + j] = c00 * y0 - c10 * y1 + c20 * y2;
+            }
+            __syncthreads();
+        }
+    }
+
+    const int half_p2 = p2 >> 1;
+    for (int step = step_start; step < p2; step <<= 1, ++step_shift) {
+        const int mask = step - 1;
+        for (int pair_idx = tid; pair_idx < half_p2; pair_idx += blockDim.x) {
+            int i0 = ((pair_idx >> step_shift) << (step_shift + 1)) | (pair_idx & mask);
+            int i1 = i0 + step;
+            for (int q = 0; q < m_fac; ++q) {
+                int off = q * p2;
+                float a = sh[off + i0];
+                float c = sh[off + i1];
+                sh[off + i0] = a + c;
+                sh[off + i1] = a - c;
+            }
+        }
+        __syncthreads();
+    }
+
+    const bool even_r = ((r & 1) == 0);
+    for (int i = tid; i < M; i += blockDim.x) {
+        float h_acc = 0.0f;
+        const half * ar = core_a + (size_t) i * r;
+        if (even_r) {
+            const half2 * ar2 = (const half2 *) ar;
+            const int r2 = r >> 1;
+            for (int j = 0; j < r2; ++j) {
+                const float2 af = __half22float2(ar2[j]);
+                h_acc += af.x * sh_hb[j * 2 + 0] + af.y * sh_hb[j * 2 + 1];
+            }
+        } else {
+            for (int j = 0; j < r; ++j) {
+                h_acc += __half2float(ar[j]) * sh_hb[j];
+            }
+        }
+        ob[i] = sh[i] * inv_sqrt_p2 * (float) signs[i] + h_acc;
+    }
+}
+
+static __global__ void __launch_bounds__(128) k_f16_gemm_wmma_add(
+        const half  * __restrict__ w,
+        const float * __restrict__ x,
+        float       * __restrict__ dst,
+        int M, int K, int T) {
+#if defined(AMD_WMMA_128B_AVAILABLE)
+    const int warp_id  = threadIdx.x >> 5;
+    const int lane     = threadIdx.x & 31;
+    const int l16      = lane & 15;
+    const int half_id  = lane >> 4;
+    const int row_hi   = half_id * 8;
+    const int row_base = blockIdx.x * 64 + warp_id * 16;
+    const int my_row   = row_base + l16;
+    const int row_safe = (my_row < M) ? my_row : (M - 1);
+
+    const int tb = (int) blockIdx.y * 64;
+    int t_idx[4];
+    bool has_t[4];
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int ti = tb + it * 16 + l16;
+        t_idx[it] = (ti < T) ? ti : -1;
+        has_t[it] = (tb + it * 16 < T);
+    }
+
+    const half * wrow = w + (size_t) row_safe * K;
+    const int n_steps = K >> 4;
+
+    __attribute__((ext_vector_type(8))) float c[4];
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        c[it] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    for (int step = 0; step < n_steps; ++step) {
+        const int k_off = step * 16 + half_id * 8;
+        const uint4 raw = *(const uint4 *) (wrow + k_off);
+        const __attribute__((ext_vector_type(8))) _Float16 a_frag = *(const __attribute__((ext_vector_type(8))) _Float16 *) &raw;
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            if (has_t[it]) {
+                __attribute__((ext_vector_type(8))) _Float16 bf = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (t_idx[it] >= 0) {
+                    const float4 v0 = *(const float4 *) (x + (size_t) t_idx[it] * K + k_off);
+                    const float4 v1 = *(const float4 *) (x + (size_t) t_idx[it] * K + k_off + 4);
+                    bf[0] = (_Float16) v0.x; bf[1] = (_Float16) v0.y;
+                    bf[2] = (_Float16) v0.z; bf[3] = (_Float16) v0.w;
+                    bf[4] = (_Float16) v1.x; bf[5] = (_Float16) v1.y;
+                    bf[6] = (_Float16) v1.z; bf[7] = (_Float16) v1.w;
+                }
+                c[it] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, bf, c[it]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        if (t_idx[it] >= 0) {
+            float * outp = dst + (size_t) t_idx[it] * M + row_base + row_hi;
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                if (row_base + row_hi + l < M) outp[l] += c[it][l];
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, x, dst, M, K, T);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static inline bool odce8_is_rdna4_dev(const ggml_backend_cuda_context & ctx) {
+#if defined(GGML_USE_HIP)
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    return GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc);
+#else
+    GGML_UNUSED(ctx);
+    return false;
+#endif
+}
+
+// Fast parallel F16 GEMV with += epilogue (for M > 512 in decode: spreads rows across all CUs!)
+static __global__ void __launch_bounds__(128) k_f16_gemv_add(
+        const half  * __restrict__ w,
+        const float * __restrict__ x,
+        float       * __restrict__ dst,
+        int M, int K, int T) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row     = blockIdx.x * 4 + warp_id;
+    const int t       = blockIdx.y;
+    if (row >= M || t >= T) return;
+
+    const half * wr = w + (size_t) row * K;
+    const int K4 = K >> 2;
+    const float4 * x4 = (const float4 *) (x + (size_t) t * K);
+    float acc = 0.0f;
+    for (int i = lane; i < K4; i += 32) {
+        const float4 xv = x4[i];
+        const half2 h0 = *(const half2 *) (wr + i * 4);
+        const half2 h1 = *(const half2 *) (wr + i * 4 + 2);
+        const float2 f0 = __half22float2(h0);
+        const float2 f1 = __half22float2(h1);
+        acc += f0.x * xv.x + f0.y * xv.y + f1.x * xv.z + f1.y * xv.w;
+    }
+    acc = odce8_warp_sum(acc);
+    if (lane == 0) dst[(size_t) t * M + row] += acc;
+}
+
+void ggml_cuda_op_odce8_rht_inv_add_hsvd(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * y_rot  = dst->src[0];
+    const ggml_tensor * signs  = dst->src[1];
+    const ggml_tensor * core_a = dst->src[2];
+    const ggml_tensor * hb     = dst->src[3];
+    const int M = (int) y_rot->ne[0];
+    const int r = (int) core_a->ne[0];
+    const int p2 = M & -M;
+    const int m_fac = M / p2;
+    const int64_t T = ggml_nelements(y_rot) / M;
+    cudaStream_t stream = ctx.stream();
+
+    if (T > 8 && odce8_is_rdna4_dev(ctx) && (M % 16) == 0 && (r % 16) == 0) {
+        // Prefill RDNA4 fast path: RHT_inv into dst + WMMA += epilogue (zero separate ADD!)
+        k_odce8_rht<<<T, 256, (size_t) M * sizeof(float), stream>>>(
+            (const float *) y_rot->data, (const int8_t *) signs->data, (float *) dst->data, M, m_fac, p2, 1);
+        dim3 grid((M + 63) / 64, (int) ((T + 63) / 64), 1);
+        k_f16_gemm_wmma_add<<<grid, 128, 0, stream>>>(
+            (const half *) core_a->data, (const float *) hb->data, (float *) dst->data, M, r, (int) T);
+    } else if (T <= 8 && M > 512 && (r & 3) == 0) {
+        // Decode large M (2048/4096): RHT_inv + full-CU parallel GEMV += epilogue (zero separate ADD!)
+        k_odce8_rht<<<T, 256, (size_t) M * sizeof(float), stream>>>(
+            (const float *) y_rot->data, (const int8_t *) signs->data, (float *) dst->data, M, m_fac, p2, 1);
+        dim3 grid((M + 3) / 4, (int) T, 1);
+        k_f16_gemv_add<<<grid, 128, 0, stream>>>(
+            (const half *) core_a->data, (const float *) hb->data, (float *) dst->data, M, r, (int) T);
+    } else {
+        // Decode small M (<= 512): 1 single fused launch! (Also portable non-RDNA4 fallback)
+        k_odce8_rht_inv_add_hsvd<<<T, 256, (size_t) (M + r) * sizeof(float), stream>>>(
+            (const float *) y_rot->data, (const int8_t *) signs->data,
+            (const half *) core_a->data, (const float *) hb->data, (float *) dst->data,
+            M, r, m_fac, p2);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// =========================================================================
 // Kernel 4: Super-Fused RHT_inv -> SiLU(g)*u -> RHT_fwd (1 launch for all T)
 // =========================================================================
 

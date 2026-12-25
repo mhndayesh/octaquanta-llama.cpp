@@ -12233,6 +12233,36 @@ void ggml_compute_forward_odce8_moe_router(const ggml_compute_params * params, g
     }
 }
 
+void ggml_compute_forward_odce8_rht_inv_add_hsvd(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * y_rot  = dst->src[0];
+    const ggml_tensor * signs  = dst->src[1];
+    const ggml_tensor * core_a = dst->src[2];
+    const ggml_tensor * hb     = dst->src[3];
+    const int M = (int) y_rot->ne[0];
+    const int r = (int) core_a->ne[0];
+    const int64_t nrows = ggml_nelements(y_rot) / M;
+    const float * yp = (const float *) y_rot->data;
+    const int8_t * sp = (const int8_t *) signs->data;
+    const ggml_fp16_t * ap = (const ggml_fp16_t *) core_a->data;
+    const float * hp = (const float *) hb->data;
+    float * out = (float *) dst->data;
+
+    std::vector<float> tmp(M);
+    for (int64_t row = params->ith; row < nrows; row += params->nth) {
+        odce8_rht_row_cpu(yp + row * M, tmp.data(), sp, M, 1);
+        const float * hrow = hp + row * r;
+        float * orow = out + row * M;
+        for (int i = 0; i < M; ++i) {
+            const ggml_fp16_t * arow = ap + (size_t) i * r;
+            float acc = 0.0f;
+            for (int j = 0; j < r; ++j) {
+                acc += ggml_fp16_to_fp32(arow[j]) * hrow[j];
+            }
+            orow[i] = tmp[i] + acc;
+        }
+    }
+}
+
 // ggml_compute_forward_top_k_mask
 
 void ggml_compute_forward_top_k_mask(

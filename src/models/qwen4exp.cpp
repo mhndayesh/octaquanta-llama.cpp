@@ -1696,20 +1696,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             const int64_t I = model.layers[il].ffn_gate_shexp->ne[1];
             ggml_tensor * s_H = model.odce8_rht_signs.at(H);
             ggml_tensor * s_I = model.odce8_rht_signs.at(I);
-            auto run_hsvd_add = [&](ggml_tensor * w, ggml_tensor * y, ggml_tensor * x) {
+            auto run_odce8_fused = [&](ggml_tensor * w, ggml_tensor * x_rot, ggml_tensor * x, ggml_tensor * s_out) {
+                ggml_tensor * y_rot = ggml_mul_mat(ctx0, w, x_rot);
                 auto it = model.odce8_hsvd.find(w);
+                if (it != model.odce8_hsvd.end() &&
+                    it->second.first->type == GGML_TYPE_F16 &&
+                    it->second.first->ne[0] <= 256) {
+                    ggml_tensor * hb = ggml_mul_mat(ctx0, it->second.second, x);
+                    return ggml_odce8_rht_inv_add_hsvd(ctx0, y_rot, s_out, it->second.first, hb);
+                }
+                ggml_tensor * y = ggml_odce8_rht(ctx0, y_rot, s_out, 1);
                 if (it != model.odce8_hsvd.end()) {
                     y = ggml_add(ctx0, y, ggml_mul_mat(ctx0, it->second.first, ggml_mul_mat(ctx0, it->second.second, x)));
                 }
                 return y;
             };
-            ggml_tensor * sg = run_hsvd_add(model.layers[il].ffn_gate_shexp,
-                ggml_odce8_rht(ctx0, ggml_mul_mat(ctx0, model.layers[il].ffn_gate_shexp, shared_cur_rot), s_I, 1), cur);
-            ggml_tensor * su = run_hsvd_add(model.layers[il].ffn_up_shexp,
-                ggml_odce8_rht(ctx0, ggml_mul_mat(ctx0, model.layers[il].ffn_up_shexp, shared_cur_rot), s_I, 1), cur);
+            ggml_tensor * sg = run_odce8_fused(model.layers[il].ffn_gate_shexp, shared_cur_rot, cur, s_I);
+            ggml_tensor * su = run_odce8_fused(model.layers[il].ffn_up_shexp, shared_cur_rot, cur, s_I);
             ggml_tensor * sa = ggml_mul(ctx0, ggml_silu(ctx0, sg), su);
-            ffn_shexp = run_hsvd_add(model.layers[il].ffn_down_shexp,
-                ggml_odce8_rht(ctx0, ggml_mul_mat(ctx0, model.layers[il].ffn_down_shexp, ggml_odce8_rht(ctx0, sa, s_I, 0)), s_H, 1), sa);
+            ffn_shexp = run_odce8_fused(model.layers[il].ffn_down_shexp, ggml_odce8_rht(ctx0, sa, s_I, 0), sa, s_H);
         } else {
             ffn_shexp = build_ffn(cur,
                 model.layers[il].ffn_up_shexp, NULL,

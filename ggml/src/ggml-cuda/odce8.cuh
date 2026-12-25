@@ -68,3 +68,4 @@ void ggml_cuda_op_odce8_rht_swiglu_rht(ggml_backend_cuda_context & ctx, ggml_ten
 void ggml_cuda_op_odce8_moe_gate_up(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_odce8_moe_down_accum(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_odce8_moe_router(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_op_odce8_rht_inv_add_hsvd(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

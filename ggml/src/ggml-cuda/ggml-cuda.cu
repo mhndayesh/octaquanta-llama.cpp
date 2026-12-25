@@ -2429,6 +2429,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_ODCE8_MOE_ROUTER:
             ggml_cuda_op_odce8_moe_router(ctx, dst);
             break;
+        case GGML_OP_ODCE8_RHT_INV_ADD_HSVD:
+            ggml_cuda_op_odce8_rht_inv_add_hsvd(ctx, dst);
+            break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
             break;
@@ -4287,6 +4290,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_ODCE8_MOE_GATE_UP:
         case GGML_OP_ODCE8_MOE_DOWN_ACCUM:
         case GGML_OP_ODCE8_MOE_ROUTER:
+        case GGML_OP_ODCE8_RHT_INV_ADD_HSVD:
             return true;
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)

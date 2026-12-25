@@ -1158,9 +1158,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "ODCE8_MOE_GATE_UP",
     "ODCE8_MOE_DOWN_ACCUM",
     "ODCE8_MOE_ROUTER",
+    "ODCE8_RHT_INV_ADD_HSVD",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1281,9 +1282,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "odce8_moe_gate_up(g3, u3, x_rot, ids, g2, u2)",
     "odce8_moe_down_accum(d3, act_rot, ids, w, d2)",
     "odce8_moe_router(logits, k)",
+    "odce8_rht_inv_add_hsvd(y_rot, signs, core_a, hb)",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -7009,6 +7011,29 @@ struct ggml_tensor * ggml_odce8_moe_router(
     result->op     = GGML_OP_ODCE8_MOE_ROUTER;
     result->src[0] = logits;
     ggml_set_op_params_i32(result, 0, top_k);
+    return result;
+}
+
+// ggml_odce8_rht_inv_add_hsvd: dst = RHT_inv(y_rot, signs) + core_a @ hb
+struct ggml_tensor * ggml_odce8_rht_inv_add_hsvd(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * y_rot,
+        struct ggml_tensor  * signs_i8,
+        struct ggml_tensor  * core_a,
+        struct ggml_tensor  * hb) {
+    GGML_ASSERT(y_rot->type == GGML_TYPE_F32);
+    GGML_ASSERT(signs_i8->type == GGML_TYPE_I8);
+    GGML_ASSERT(core_a->type == GGML_TYPE_F16);
+    GGML_ASSERT(hb->type == GGML_TYPE_F32);
+    GGML_ASSERT(signs_i8->ne[0] == y_rot->ne[0]);
+    GGML_ASSERT(core_a->ne[1] == y_rot->ne[0]);
+    GGML_ASSERT(core_a->ne[0] == hb->ne[0]);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, y_rot->ne);
+    result->op     = GGML_OP_ODCE8_RHT_INV_ADD_HSVD;
+    result->src[0] = y_rot;
+    result->src[1] = signs_i8;
+    result->src[2] = core_a;
+    result->src[3] = hb;
     return result;
 }
 

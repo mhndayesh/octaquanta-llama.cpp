@@ -1925,8 +1925,14 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         GGML_ASSERT(it_in != model.odce8_rht_signs.end() && it_out != model.odce8_rht_signs.end());
         ggml_tensor * cur_rot = ggml_odce8_rht(ctx0, cur, it_in->second, 0);
         ggml_tensor * y_rot   = ggml_mul_mat(ctx0, w, cur_rot);
-        ggml_tensor * res     = ggml_odce8_rht(ctx0, y_rot, it_out->second, 1);
         auto it_h = model.odce8_hsvd.find(w);
+        if (it_h != model.odce8_hsvd.end() &&
+            it_h->second.first->type == GGML_TYPE_F16 &&
+            it_h->second.first->ne[0] <= 256) {
+            ggml_tensor * hb = ggml_mul_mat(ctx0, it_h->second.second, cur);
+            return ggml_odce8_rht_inv_add_hsvd(ctx0, y_rot, it_out->second, it_h->second.first, hb);
+        }
+        ggml_tensor * res = ggml_odce8_rht(ctx0, y_rot, it_out->second, 1);
         if (it_h != model.odce8_hsvd.end()) {
             ggml_tensor * hb = ggml_mul_mat(ctx0, it_h->second.second, cur);
             ggml_tensor * ha = ggml_mul_mat(ctx0, it_h->second.first, hb);
