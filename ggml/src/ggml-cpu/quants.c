@@ -1448,3 +1448,68 @@ void quantize_row_iq4_xs(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
     assert(k % QK_K == 0);
     quantize_iq4_xs(x, y, 1, k, NULL);
 }
+
+// ============================ ODC-E8 Voronoi lattice CPU vec_dot (universal fallback)
+
+void ggml_vec_dot_odce8_3b_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const int nb = n / QK_ODCE8;
+    const block_odce8_3b * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+    float tmp[QK_ODCE8];
+    float sumf = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        dequantize_row_odce8_3b(x + b, tmp, QK_ODCE8);
+        const float * yb = y + (size_t) b * QK_ODCE8;
+        for (int j = 0; j < QK_ODCE8; ++j) {
+            sumf += tmp[j] * yb[j];
+        }
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_odce8_2b_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const int nb = n / QK_ODCE8;
+    const block_odce8_2b * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+    float tmp[QK_ODCE8];
+    float sumf = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        dequantize_row_odce8_2b(x + b, tmp, QK_ODCE8);
+        const float * yb = y + (size_t) b * QK_ODCE8;
+        for (int j = 0; j < QK_ODCE8; ++j) {
+            sumf += tmp[j] * yb[j];
+        }
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_odce8_3b_128_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const int nb = n / QK_ODCE8_128;
+    const block_odce8_3b_128 * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+    float tmp[QK_ODCE8_128];
+    float sumf = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        dequantize_row_odce8_3b_128(x + b, tmp, QK_ODCE8_128);
+        const float * yb = y + (size_t) b * QK_ODCE8_128;
+        for (int j = 0; j < QK_ODCE8_128; ++j) {
+            sumf += tmp[j] * yb[j];
+        }
+    }
+    *s = sumf;
+}
