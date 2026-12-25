@@ -487,8 +487,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             ggml_cuda_op_odce8_mul_mat_vec(ctx, src0, src1, dst);
             return false;
         }
-        if ((src0->type == GGML_TYPE_ODCE8_3B || src0->type == GGML_TYPE_ODCE8_2B) &&
-            src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
             ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
             if (ggml_cuda_op_odce8_mul_mat_wmma(ctx, src0, src1, dst)) {
