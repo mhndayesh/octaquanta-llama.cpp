@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# OctaQuanta (ODCE8) auto-detect launcher & builder for Linux / macOS.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+MODELS_DIR="${ROOT_DIR}/models"
+BACKEND="auto"
+MODEL=""
+PORT=8080
+CTX=4096
+NGL=99
+NO_BROWSER=0
+DETECT_ONLY=0
+DRY_RUN=0
+NO_MTP=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --model)       MODEL="$2"; shift 2 ;;
+    --backend)     BACKEND="$2"; shift 2 ;;
+    --port)        PORT="$2"; shift 2 ;;
+    --ctx)         CTX="$2"; shift 2 ;;
+    --ngl)         NGL="$2"; shift 2 ;;
+    --models-dir)  MODELS_DIR="$2"; shift 2 ;;
+    --no-browser)  NO_BROWSER=1; shift ;;
+    --detect-only) DETECT_ONLY=1; shift ;;
+    --dry-run)     DRY_RUN=1; shift ;;
+    --no-mtp)      NO_MTP=1; shift ;;
+    *) echo "Unknown flag: $1" >&2; exit 2 ;;
+  esac
+done
+
+OS_NAME="$(uname -s)"
+if command -v nproc >/dev/null 2>&1; then
+  CPU_CORES="$(nproc)"
+elif command -v sysctl >/dev/null 2>&1; then
+  CPU_CORES="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+else
+  CPU_CORES=4
+fi
+
+DETECTED_BACKEND="cpu"
+GPU_DESC="None"
+GPU_VRAM_GB=0
+GFX_ARCH=""
+
+if [[ "$OS_NAME" == "Darwin" ]] && [[ "$(uname -m)" == "arm64" ]]; then
+  DETECTED_BACKEND="metal"
+  GPU_DESC="Apple Silicon Metal"
+else
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    NV_LINE="$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 || true)"
+    if [[ -n "$NV_LINE" ]]; then
+      DETECTED_BACKEND="cuda"
+      GPU_DESC="$(echo "$NV_LINE" | cut -d',' -f1 | xargs)"
+      VRAM_MB="$(echo "$NV_LINE" | cut -d',' -f2 | xargs)"
+      GPU_VRAM_GB="$(( (VRAM_MB + 512) / 1024 ))"
+    fi
+  fi
+  if [[ "$DETECTED_BACKEND" != "cuda" ]] && command -v rocminfo >/dev/null 2>&1; then
+    GFX_ARCH="$(rocminfo 2>/dev/null | grep -oE 'gfx[0-9a-z]+' | head -n1 || true)"
+    if [[ -n "$GFX_ARCH" ]]; then
+      DETECTED_BACKEND="rocm"
+      GPU_DESC="AMD ROCm (${GFX_ARCH})"
+      if command -v rocm-smi >/dev/null 2>&1; then
+        VRAM_BYTES="$(rocm-smi --showmeminfo vram 2>/dev/null | grep -i 'Total Memory (B)' | head -n1 | grep -oE '[0-9]+$' || true)"
+        if [[ -n "$VRAM_BYTES" ]]; then
+          GPU_VRAM_GB="$(( (VRAM_BYTES + 536870912) / 1073741824 ))"
+        fi
+      fi
+    fi
+  fi
+fi
+
+if [[ "$BACKEND" == "auto" ]]; then
+  BACKEND="$DETECTED_BACKEND"
+fi
+
+echo "====================================================="
+echo "  OctaQuanta (ODCE8) - Auto-Detect Chat Launcher"
+echo "====================================================="
+echo "OS      : ${OS_NAME} (${CPU_CORES} threads)"
+echo "GPU     : ${GPU_DESC}"
+echo "Backend : ${BACKEND}"
+
+if [[ "$DETECT_ONLY" -eq 1 ]]; then
+  exit 0
+fi
+
+SERVER_BIN=""
+for cand in \
+  "${ROOT_DIR}/bin/${BACKEND}/llama-server" \
+  "${ROOT_DIR}/build-${BACKEND}/bin/llama-server" \
+  "${ROOT_DIR}/build/bin/llama-server"
+do
+  if [[ -x "$cand" ]]; then
+    SERVER_BIN="$cand"
+    break
+  fi
+done
+
+if [[ -z "$SERVER_BIN" ]]; then
+  if ! command -v cmake >/dev/null 2>&1; then
+    echo "Error: llama-server not found and cmake is not installed." >&2
+    exit 1
+  fi
+  BUILD_DIR="${ROOT_DIR}/build-${BACKEND}"
+  CMAKE_FLAGS=(-S "$ROOT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_EXAMPLES=ON -DLLAMA_BUILD_TESTS=OFF)
+  case "$BACKEND" in
+    rocm)
+      CMAKE_FLAGS+=(-DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON)
+      [[ -n "$GFX_ARCH" ]] && CMAKE_FLAGS+=(-DAMDGPU_TARGETS="$GFX_ARCH")
+      ;;
+    cuda)
+      CMAKE_FLAGS+=(-DGGML_CUDA=ON)
+      ;;
+    metal)
+      CMAKE_FLAGS+=(-DGGML_METAL=ON)
+      ;;
+  esac
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[DryRun] Would run: cmake ${CMAKE_FLAGS[*]}"
+  else
+    cmake "${CMAKE_FLAGS[@]}"
+    cmake --build "$BUILD_DIR" --config Release --target llama-server llama-cli llama-bench -j "$CPU_CORES"
+    SERVER_BIN="${BUILD_DIR}/bin/llama-server"
+  fi
+fi
+
+if [[ -z "$MODEL" ]]; then
+  mkdir -p "$MODELS_DIR"
+  HF_BASE="https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF/resolve/main"
+  echo ""
+  echo "Select Qwen4-35B-A3B OctaQuanta variant to download (or pass --model /path/to.gguf):"
+  echo "  [1] OQ3_UltraSmall  (23.5 GB total, best size & GSM8K)"
+  echo "  [2] OQ3_Balanced    (27.0 GB total, balanced 3-bit)"
+  echo "  [3] OQ2_3_Compact   (24.0 GB total, lowest VRAM & fastest)"
+  echo "  [4] OQ3_HQ          (36.4 GB total, closest PPL to 4-bit)"
+  echo "  [5] OQ3_Light       (26.5 GB total, light 3-bit)"
+  read -r -p "Choice [1-5]: " CHOICE
+  case "$CHOICE" in
+    1) VAR="OQ3_UltraSmall"; TAG="22GB" ;;
+    2) VAR="OQ3_Balanced";   TAG="25GB" ;;
+    3) VAR="OQ2_3_Compact";  TAG="22GB" ;;
+    4) VAR="OQ3_HQ";         TAG="34GB" ;;
+    5) VAR="OQ3_Light";      TAG="25GB" ;;
+    *) echo "Invalid choice" >&2; exit 1 ;;
+  esac
+  DEST="${MODELS_DIR}/${VAR}"
+  mkdir -p "$DEST"
+  for s in 00001-of-00002 00002-of-00002; do
+    FILE="Qwen4-35B-A3B-${VAR}-${TAG}-${s}.gguf"
+    curl -L -C - --fail --progress-bar -o "${DEST}/${FILE}" "${HF_BASE}/${VAR}/${FILE}"
+  done
+  MODEL="${DEST}/Qwen4-35B-A3B-${VAR}-${TAG}-00001-of-00002.gguf"
+fi
+
+ARGS=(-m "$MODEL" -c "$CTX" --host 127.0.0.1 --port "$PORT")
+if [[ "$BACKEND" == "cpu" ]]; then
+  ARGS+=(-ngl 0 --no-repack -t "$CPU_CORES")
+else
+  ARGS+=(-ngl "$NGL" --flash-attn on)
+  export ODCE8_HOT_CACHE_MB=auto
+  if [[ "$MODEL" == *"OQ3_HQ"* ]] && [[ "$GPU_VRAM_GB" -le 16 ]] && [[ "$GPU_VRAM_GB" -gt 0 ]]; then
+    ARGS+=(-ctk q8_0 -ctv q8_0)
+  fi
+  if [[ "$MODEL" == *"Qwen4"* ]] && [[ "$NO_MTP" -eq 0 ]]; then
+    ARGS+=(--spec-type draft-mtp --spec-draft-n-max 2)
+  fi
+fi
+
+echo "Binary  : ${SERVER_BIN:-<to-be-built>}"
+echo "Args    : ${ARGS[*]}"
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  exit 0
+fi
+
+"$SERVER_BIN" "${ARGS[@]}" &
+SERVER_PID=$!
+trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT INT TERM
+
+HEALTHY=0
+for _ in $(seq 1 180); do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "Error: llama-server exited early." >&2
+    exit 1
+  fi
+  if curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+    HEALTHY=1
+    URL="http://127.0.0.1:${PORT}"
+    echo "Ready! Chat UI: ${URL}"
+    if [[ "$NO_BROWSER" -eq 0 ]]; then
+      if command -v xdg-open >/dev/null 2>&1; then xdg-open "$URL" >/dev/null 2>&1 || true
+      elif command -v open >/dev/null 2>&1; then open "$URL" >/dev/null 2>&1 || true
+      fi
+    fi
+    break
+  fi
+  sleep 1
+done
+
+if [[ "$HEALTHY" -ne 1 ]]; then
+  echo "Error: Timed out waiting for llama-server /health on port ${PORT}." >&2
+  kill "$SERVER_PID" 2>/dev/null || true
+  exit 1
+fi
+
+wait "$SERVER_PID"

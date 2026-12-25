@@ -1,0 +1,605 @@
+<#
+.SYNOPSIS
+  Hardware auto-detecting launcher for OctaQuanta (ODCE8) llama-server.
+
+.DESCRIPTION
+  Detects CPU, RAM, and GPU (AMD ROCm / NVIDIA CUDA / Intel / CPU), selects
+  the best available llama-server.exe binary, discovers or downloads a Qwen4
+  OctaQuanta GGUF model, applies tuned flags, starts llama-server, waits for
+  /health, and opens the built-in Web Chat UI in the default browser.
+#>
+[CmdletBinding()]
+param(
+    [string]$Model = "",
+    [ValidateSet("auto", "rocm", "cuda", "cpu")]
+    [string]$Backend = "auto",
+    [int]$Port = 8080,
+    [int]$Ctx = 4096,
+    [int]$GpuLayers = 99,
+    [switch]$NoBrowser,
+    [switch]$DetectOnly,
+    [switch]$DryRun,
+    [switch]$NoMtp,
+    [string]$ModelsDir = ""
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+# Determine package/repo root (two levels up from scripts\octaquanta\)
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RootDir   = (Resolve-Path (Join-Path $ScriptDir "..\..")).Path
+if (-not $ModelsDir) {
+    $ModelsDir = Join-Path $RootDir "models"
+}
+
+$HF_BASE = "https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF/resolve/main"
+$HF_VARIANTS = @(
+    @{
+        Key    = "OQ3_UltraSmall"
+        Label  = "OQ3_UltraSmall  (23.5 GB total, 15.5 GB active) - Best size & GSM8K (49/50)"
+        Shards = @(
+            "OQ3_UltraSmall/Qwen4-35B-A3B-OQ3_UltraSmall-22GB-00001-of-00002.gguf",
+            "OQ3_UltraSmall/Qwen4-35B-A3B-OQ3_UltraSmall-22GB-00002-of-00002.gguf"
+        )
+    },
+    @{
+        Key    = "OQ3_Balanced"
+        Label  = "OQ3_Balanced    (27.0 GB total, 15.5 GB active) - Balanced daily 3-bit"
+        Shards = @(
+            "OQ3_Balanced/Qwen4-35B-A3B-OQ3_Balanced-25GB-00001-of-00002.gguf",
+            "OQ3_Balanced/Qwen4-35B-A3B-OQ3_Balanced-25GB-00002-of-00002.gguf"
+        )
+    },
+    @{
+        Key    = "OQ2_3_Compact"
+        Label  = "OQ2_3_Compact   (24.0 GB total, 12.5 GB active) - Lowest VRAM & fastest (~100 t/s)"
+        Shards = @(
+            "OQ2_3_Compact/Qwen4-35B-A3B-OQ2_3_Compact-22GB-00001-of-00002.gguf",
+            "OQ2_3_Compact/Qwen4-35B-A3B-OQ2_3_Compact-22GB-00002-of-00002.gguf"
+        )
+    },
+    @{
+        Key    = "OQ3_HQ"
+        Label  = "OQ3_HQ          (36.4 GB total, 15.9 GB active) - Closest PPL to 4-bit"
+        Shards = @(
+            "OQ3_HQ/Qwen4-35B-A3B-OQ3_HQ-34GB-00001-of-00002.gguf",
+            "OQ3_HQ/Qwen4-35B-A3B-OQ3_HQ-34GB-00002-of-00002.gguf"
+        )
+    },
+    @{
+        Key    = "OQ3_Light"
+        Label  = "OQ3_Light       (26.5 GB total, 15.0 GB active) - Light 3-bit option"
+        Shards = @(
+            "OQ3_Light/Qwen4-35B-A3B-OQ3_Light-25GB-00001-of-00002.gguf",
+            "OQ3_Light/Qwen4-35B-A3B-OQ3_Light-25GB-00002-of-00002.gguf"
+        )
+    }
+)
+
+function Get-AmdGfxArch([string]$GpuName) {
+    if ($GpuName -match "9070") { return "gfx1201" }
+    if ($GpuName -match "9060") { return "gfx1200" }
+    if ($GpuName -match "7900") { return "gfx1100" }
+    if ($GpuName -match "7800|7700") { return "gfx1101" }
+    if ($GpuName -match "7600") { return "gfx1102" }
+    if ($GpuName -match "6950|6900|6800") { return "gfx1030" }
+    if ($GpuName -match "6750|6700") { return "gfx1031" }
+    if ($GpuName -match "6650|6600") { return "gfx1032" }
+    if ($GpuName -match "890M|880M|8060S|8050S") { return "gfx1151" }
+    if ($GpuName -match "780M|760M|740M") { return "gfx1103" }
+    return ""
+}
+
+function Get-RegistryVramMap {
+    # Win32_VideoController.AdapterRAM overflows uint32 above 4 GiB.
+    # Read 64-bit HardwareInformation.qwMemorySize from Display class keys instead.
+    $map = @{}
+    $classPath = "HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    if (-not (Test-Path $classPath)) { return $map }
+    Get-ChildItem $classPath -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.PSChildName -match "^\d{4}$") {
+            try {
+                $props = Get-ItemProperty $_.PSPath -ErrorAction Stop
+                $desc  = if ($props.PSObject.Properties["DriverDesc"]) { [string]$props.DriverDesc } else { "" }
+                $qw    = if ($props.PSObject.Properties["HardwareInformation.qwMemorySize"]) { $props."HardwareInformation.qwMemorySize" } else { $null }
+                if ($desc -and $null -ne $qw) {
+                    $bytes = 0L
+                    if ($qw -is [byte[]]) {
+                        if ($qw.Length -ge 8) { $bytes = [System.BitConverter]::ToInt64($qw, 0) }
+                        elseif ($qw.Length -ge 4) { $bytes = [System.BitConverter]::ToUInt32($qw, 0) }
+                    } else {
+                        $bytes = [int64]$qw
+                    }
+                    if ($bytes -gt 0) {
+                        $gb = [math]::Round($bytes / 1GB, 2)
+                        if (-not $map.ContainsKey($desc) -or $gb -gt $map[$desc]) {
+                            $map[$desc] = $gb
+                        }
+                    }
+                }
+            } catch {
+                # Ignore unreadable subkeys
+            }
+        }
+    }
+    return $map
+}
+
+function Get-OctaQuantaHardware {
+    $cpuName  = "Unknown CPU"
+    $physCores = [Environment]::ProcessorCount
+    $logCores  = [Environment]::ProcessorCount
+    $ramTotalGb = 0.0
+    $ramFreeGb  = 0.0
+
+    try {
+        $cpus = @(Get-CimInstance Win32_Processor -ErrorAction Stop)
+        if ($cpus.Count -gt 0) {
+            $cpuName   = ($cpus[0].Name).Trim()
+            $physSum   = ($cpus | Measure-Object -Property NumberOfCores -Sum).Sum
+            $logSum    = ($cpus | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum
+            if ($physSum -gt 0) { $physCores = [int]$physSum }
+            if ($logSum  -gt 0) { $logCores  = [int]$logSum }
+        }
+    } catch { }
+
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $ramTotalGb = [math]::Round(($os.TotalVisibleMemorySize * 1KB) / 1GB, 2)
+        $ramFreeGb  = [math]::Round(($os.FreePhysicalMemory * 1KB) / 1GB, 2)
+    } catch { }
+
+    $gpus = New-Object System.Collections.Generic.List[object]
+
+    # 1. Probe NVIDIA via nvidia-smi (most accurate VRAM)
+    $nvSmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if ($nvSmi) {
+        try {
+            $nvOut = & $nvSmi.Source --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null
+            foreach ($line in @($nvOut)) {
+                if ($line -and $line -match "^([^,]+),\s*(\d+)") {
+                    $gName = $Matches[1].Trim()
+                    $gGb   = [math]::Round([double]$Matches[2] / 1024.0, 2)
+                    $gpus.Add([PSCustomObject]@{
+                        Vendor  = "NVIDIA"
+                        Name    = $gName
+                        VramGb  = $gGb
+                        GfxArch = ""
+                    })
+                }
+            }
+        } catch { }
+    }
+
+    # 2. Probe Win32_VideoController + 64-bit registry VRAM
+    $vramMap = Get-RegistryVramMap
+    try {
+        $vcs = @(Get-CimInstance Win32_VideoController -ErrorAction Stop)
+        foreach ($vc in $vcs) {
+            $name = ([string]$vc.Name).Trim()
+            if (-not $name) { continue }
+            if ($name -match "Basic Display|Indirect|Virtual|Parsec|Remote Desktop|Citrix|Meta|Miracast") { continue }
+
+            $vendor = "Other"
+            if ($name -match "AMD|Radeon") { $vendor = "AMD" }
+            elseif ($name -match "NVIDIA|GeForce|RTX|GTX|Quadro|Tesla") { $vendor = "NVIDIA" }
+            elseif ($name -match "Intel|Arc|Iris|UHD") { $vendor = "Intel" }
+
+            # Skip NVIDIA duplicates if already populated from nvidia-smi
+            if ($vendor -eq "NVIDIA" -and @($gpus | Where-Object { $_.Vendor -eq "NVIDIA" }).Count -gt 0) {
+                continue
+            }
+
+            $vramGb = 0.0
+            if ($vramMap.ContainsKey($name)) {
+                $vramGb = $vramMap[$name]
+            } elseif ($vc.AdapterRAM -and [uint64]$vc.AdapterRAM -gt 0) {
+                $vramGb = [math]::Round([uint64]$vc.AdapterRAM / 1GB, 2)
+            }
+
+            $gfx = if ($vendor -eq "AMD") { Get-AmdGfxArch $name } else { "" }
+            $gpus.Add([PSCustomObject]@{
+                Vendor  = $vendor
+                Name    = $name
+                VramGb  = $vramGb
+                GfxArch = $gfx
+            })
+        }
+    } catch { }
+
+    [object[]]$gpuArray = @($gpus.ToArray())
+    return [PSCustomObject]@{
+        CpuName       = $cpuName
+        PhysicalCores = $physCores
+        LogicalCores  = $logCores
+        RamTotalGb    = $ramTotalGb
+        RamFreeGb     = $ramFreeGb
+        Gpus          = $gpuArray
+    }
+}
+
+function Find-BackendServer([string]$Name) {
+    $candidates = @()
+    switch ($Name) {
+        "rocm" {
+            $candidates = @(
+                (Join-Path $RootDir "bin\rocm\llama-server.exe"),
+                (Join-Path $RootDir "build-hip-win-rel\bin\llama-server.exe"),
+                (Join-Path $RootDir "build-hip-win\bin\llama-server.exe")
+            )
+        }
+        "cuda" {
+            $candidates = @(
+                (Join-Path $RootDir "bin\cuda\llama-server.exe"),
+                (Join-Path $RootDir "build-cuda-win-rel\bin\llama-server.exe"),
+                (Join-Path $RootDir "build-cuda-win\bin\llama-server.exe")
+            )
+        }
+        "cpu" {
+            $candidates = @(
+                (Join-Path $RootDir "bin\cpu\llama-server.exe"),
+                (Join-Path $RootDir "build-cpu-win-rel\bin\llama-server.exe"),
+                (Join-Path $RootDir "build-cpu-win\bin\llama-server.exe"),
+                (Join-Path $RootDir "llama-server.exe")
+            )
+        }
+    }
+    foreach ($p in $candidates) {
+        if (Test-Path $p) { return (Resolve-Path $p).Path }
+    }
+    return $null
+}
+
+function Get-SourceBuildGfxArch([string]$ServerExe) {
+    # Source builds live at <build>\bin\llama-server.exe with CMakeCache.txt at <build>\CMakeCache.txt
+    $binDir   = Split-Path -Parent $ServerExe
+    $buildDir = Split-Path -Parent $binDir
+    $cache    = Join-Path $buildDir "CMakeCache.txt"
+    if (-not (Test-Path $cache)) { return "" }
+    $line = Select-String -Path $cache -Pattern "^CMAKE_HIP_ARCHITECTURES:[^=]*=(.+)$" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($line) { return $line.Matches[0].Groups[1].Value.Trim() }
+    return ""
+}
+
+function Resolve-OctaQuantaBinary([object]$Hw, [string]$Requested) {
+    $rocmExe = Find-BackendServer "rocm"
+    $cudaExe = Find-BackendServer "cuda"
+    $cpuExe  = Find-BackendServer "cpu"
+
+    $amdGfx1201 = @($Hw.Gpus | Where-Object { $_.Vendor -eq "AMD" -and $_.GfxArch -eq "gfx1201" })
+    $amdAny     = @($Hw.Gpus | Where-Object { $_.Vendor -eq "AMD" })
+    $nvAny      = @($Hw.Gpus | Where-Object { $_.Vendor -eq "NVIDIA" })
+
+    if ($Requested -ne "auto") {
+        $chosen = Find-BackendServer $Requested
+        if (-not $chosen) {
+            throw "Requested backend '$Requested' binary (llama-server.exe) was not found under $RootDir."
+        }
+        $gpuObj = $null
+        if ($Requested -eq "rocm" -and $amdAny.Count -gt 0) { $gpuObj = $amdAny[0] }
+        elseif ($Requested -eq "cuda" -and $nvAny.Count -gt 0) { $gpuObj = $nvAny[0] }
+        return [PSCustomObject]@{
+            Backend = $Requested
+            Exe     = $chosen
+            Gpu     = $gpuObj
+            Note    = "Manually selected backend '$Requested'"
+        }
+    }
+
+    if ($amdGfx1201.Count -gt 0 -and $rocmExe) {
+        return [PSCustomObject]@{
+            Backend = "rocm"
+            Exe     = $rocmExe
+            Gpu     = $amdGfx1201[0]
+            Note    = "Matched AMD RDNA4 (gfx1201) with ROCm binary"
+        }
+    }
+    if ($amdAny.Count -gt 0 -and $rocmExe) {
+        $builtTargets = Get-SourceBuildGfxArch $rocmExe
+        if ($builtTargets) {
+            foreach ($g in $amdAny) {
+                if ($g.GfxArch -and $builtTargets -match [regex]::Escape($g.GfxArch)) {
+                    return [PSCustomObject]@{
+                        Backend = "rocm"
+                        Exe     = $rocmExe
+                        Gpu     = $g
+                        Note    = "Matched AMD $($g.GfxArch) with source-built ROCm binary"
+                    }
+                }
+            }
+        }
+    }
+    if ($nvAny.Count -gt 0 -and $cudaExe) {
+        return [PSCustomObject]@{
+            Backend = "cuda"
+            Exe     = $cudaExe
+            Gpu     = $nvAny[0]
+            Note    = "Matched NVIDIA GPU with CUDA binary"
+        }
+    }
+
+    $note = "Using universal CPU (AVX2) backend"
+    if ($nvAny.Count -gt 0 -and -not $cudaExe) {
+        $note = "NVIDIA GPU detected, but no CUDA binary is bundled in this ZIP; falling back to CPU (run scripts\octaquanta\octaquanta-build.ps1 from source for CUDA)."
+    } elseif ($amdAny.Count -gt 0 -and $amdGfx1201.Count -eq 0) {
+        $note = "AMD GPU ($($amdAny[0].Name)) does not match bundled gfx1201 ROCm build; falling back to CPU (run scripts\octaquanta\octaquanta-build.ps1 from source to target your GPU)."
+    } elseif (-not $rocmExe -and -not $cudaExe -and -not $cpuExe) {
+        return $null
+    }
+
+    if ($cpuExe) {
+        return [PSCustomObject]@{
+            Backend = "cpu"
+            Exe     = $cpuExe
+            Gpu     = $null
+            Note    = $note
+        }
+    }
+    if ($rocmExe) {
+        return [PSCustomObject]@{
+            Backend = "rocm"
+            Exe     = $rocmExe
+            Gpu     = $(if ($amdAny.Count -gt 0) { $amdAny[0] } else { $null })
+            Note    = "No CPU binary found; using ROCm binary"
+        }
+    }
+    return $null
+}
+
+function Find-LocalModels {
+    $searchRoots = @($ModelsDir, $RootDir)
+    if ($env:USERPROFILE) {
+        $lmPath = Join-Path $env:USERPROFILE ".lmstudio\models\octaquanta"
+        if (Test-Path $lmPath) { $searchRoots += $lmPath }
+    }
+    $found = New-Object System.Collections.Generic.List[string]
+    $seen  = @{}
+    foreach ($sr in $searchRoots) {
+        if (-not (Test-Path $sr)) { continue }
+        $depth = if ($sr -eq $RootDir) { 2 } else { 4 }
+        $files = Get-ChildItem -Path $sr -Filter "*.gguf" -Recurse -Depth $depth -ErrorAction SilentlyContinue
+        foreach ($f in $files) {
+            # Skip non-primary shards (keep 00001-of-NNNNN and single-file GGUFs)
+            if ($f.Name -match "-\d{5}-of-\d{5}\.gguf$" -and $f.Name -notmatch "-00001-of-\d{5}\.gguf$") {
+                continue
+            }
+            $full = $f.FullName
+            if (-not $seen.ContainsKey($full.ToLower())) {
+                $seen[$full.ToLower()] = $true
+                $found.Add($full)
+            }
+        }
+    }
+    return @($found)
+}
+
+function Invoke-HfVariantDownload([hashtable]$Variant) {
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if (-not $curl) {
+        throw "curl.exe not found. Please download manually from https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF"
+    }
+    $destFolder = Join-Path $ModelsDir $Variant.Key
+    New-Item -ItemType Directory -Force -Path $destFolder | Out-Null
+    Write-Host ""
+    Write-Host "[Download] Fetching $($Variant.Key) into $destFolder ..." -ForegroundColor Cyan
+    foreach ($rel in $Variant.Shards) {
+        $url  = "$HF_BASE/$rel"
+        $file = Split-Path -Leaf $rel
+        $out  = Join-Path $destFolder $file
+        Write-Host "  -> $file"
+        & $curl.Source -L -C - --fail --progress-bar -o $out $url
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed downloading $url (curl exit $LASTEXITCODE). Re-run to resume."
+        }
+    }
+    $firstShard = Join-Path $destFolder (Split-Path -Leaf $Variant.Shards[0])
+    Write-Host "[Download] Done: $firstShard" -ForegroundColor Green
+    return $firstShard
+}
+
+function Select-ModelPath([string]$ExplicitModel) {
+    if ($ExplicitModel) {
+        if (-not (Test-Path $ExplicitModel)) {
+            throw "Model file not found: $ExplicitModel"
+        }
+        return (Resolve-Path $ExplicitModel).Path
+    }
+
+    $local = @(Find-LocalModels)
+    Write-Host ""
+    Write-Host "=== Select Model ===" -ForegroundColor Cyan
+    $idx = 1
+    $choices = @()
+    foreach ($m in $local) {
+        $szGb = [math]::Round((Get-Item $m).Length / 1GB, 2)
+        Write-Host ("  [{0}] Local: {1}  ({2} GB shard)" -f $idx, (Split-Path -Leaf $m), $szGb)
+        $choices += @{ Type = "local"; Value = $m }
+        $idx++
+    }
+    foreach ($v in $HF_VARIANTS) {
+        Write-Host ("  [{0}] Download: {1}" -f $idx, $v.Label)
+        $choices += @{ Type = "download"; Value = $v }
+        $idx++
+    }
+    Write-Host ("  [{0}] Enter custom .gguf path" -f $idx)
+    $choices += @{ Type = "custom"; Value = $null }
+
+    while ($true) {
+        $raw = Read-Host "Enter choice (1-$($choices.Count))"
+        $num = 0
+        if ([int]::TryParse($raw, [ref]$num) -and $num -ge 1 -and $num -le $choices.Count) {
+            $sel = $choices[$num - 1]
+            switch ($sel.Type) {
+                "local"    { return $sel.Value }
+                "download" { return (Invoke-HfVariantDownload $sel.Value) }
+                "custom"   {
+                    $custom = (Read-Host "Full path to .gguf file").Trim('"')
+                    if (Test-Path $custom) { return (Resolve-Path $custom).Path }
+                    Write-Host "File not found: $custom" -ForegroundColor Yellow
+                }
+            }
+        } else {
+            Write-Host "Please enter a number between 1 and $($choices.Count)." -ForegroundColor Yellow
+        }
+    }
+}
+
+# --- Main ---
+Write-Host ""
+Write-Host "=====================================================" -ForegroundColor DarkCyan
+Write-Host "  OctaQuanta (ODCE8) - Auto-Detect Chat Launcher" -ForegroundColor Cyan
+Write-Host "=====================================================" -ForegroundColor DarkCyan
+
+$hw = Get-OctaQuantaHardware
+Write-Host ("CPU : {0} ({1} cores / {2} threads)" -f $hw.CpuName, $hw.PhysicalCores, $hw.LogicalCores)
+Write-Host ("RAM : {0} GB total ({1} GB free)" -f $hw.RamTotalGb, $hw.RamFreeGb)
+if ($hw.Gpus.Count -eq 0) {
+    Write-Host "GPU : None detected"
+} else {
+    foreach ($g in $hw.Gpus) {
+        $archText = if ($g.GfxArch) { " [$($g.GfxArch)]" } else { "" }
+        $vramText = if ($g.VramGb -gt 0) { " ($($g.VramGb) GB VRAM)" } else { "" }
+        Write-Host ("GPU : [{0}] {1}{2}{3}" -f $g.Vendor, $g.Name, $vramText, $archText)
+    }
+}
+
+$resolved = Resolve-OctaQuantaBinary $hw $Backend
+if (-not $resolved) {
+    Write-Host ""
+    Write-Host "[Error] No compiled llama-server.exe found." -ForegroundColor Red
+    $buildScript = Join-Path $ScriptDir "octaquanta-build.ps1"
+    if (Test-Path $buildScript) {
+        Write-Host "Run $buildScript to auto-build for your PC." -ForegroundColor Yellow
+    }
+    exit 1
+}
+
+Write-Host ""
+Write-Host ("Backend : {0} ({1})" -f $resolved.Backend.ToUpper(), $resolved.Note) -ForegroundColor Green
+Write-Host ("Binary  : {0}" -f $resolved.Exe)
+
+if ($DetectOnly) {
+    exit 0
+}
+
+$modelPath = Select-ModelPath $Model
+$modelLeaf = Split-Path -Leaf $modelPath
+
+# Build tuned launch arguments
+$serverArgs = New-Object System.Collections.Generic.List[string]
+$serverArgs.Add("-m");     $serverArgs.Add($modelPath)
+$serverArgs.Add("-c");     $serverArgs.Add([string]$Ctx)
+$serverArgs.Add("--host"); $serverArgs.Add("127.0.0.1")
+$serverArgs.Add("--port"); $serverArgs.Add([string]$Port)
+
+$envVars = @{}
+if ($resolved.Backend -eq "cpu") {
+    $serverArgs.Add("-ngl"); $serverArgs.Add("0")
+    $serverArgs.Add("--no-repack")
+    $serverArgs.Add("-t"); $serverArgs.Add([string]$hw.PhysicalCores)
+} else {
+    $serverArgs.Add("-ngl"); $serverArgs.Add([string]$GpuLayers)
+    $serverArgs.Add("--flash-attn"); $serverArgs.Add("on")
+    $envVars["ODCE8_HOT_CACHE_MB"] = "auto"
+
+    if ($resolved.Backend -eq "rocm") {
+        $amdDiscreteCount = @($hw.Gpus | Where-Object { $_.Vendor -eq "AMD" -and $_.VramGb -ge 4 }).Count
+        if ($amdDiscreteCount -gt 1) {
+            $envVars["HIP_VISIBLE_DEVICES"] = "0"
+        }
+    }
+
+    if ($modelLeaf -match "OQ3_HQ" -and $resolved.Gpu -and $resolved.Gpu.VramGb -le 16.5) {
+        $serverArgs.Add("-ctk"); $serverArgs.Add("q8_0")
+        $serverArgs.Add("-ctv"); $serverArgs.Add("q8_0")
+    }
+    if ($modelLeaf -match "Qwen4" -and -not $NoMtp) {
+        $serverArgs.Add("--spec-type"); $serverArgs.Add("draft-mtp")
+        $serverArgs.Add("--spec-draft-n-max"); $serverArgs.Add("2")
+    }
+}
+
+Write-Host ""
+Write-Host ("Model : {0}" -f $modelPath)
+if ($envVars.Count -gt 0) {
+    $envSummary = ($envVars.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join " "
+    Write-Host ("Env   : {0}" -f $envSummary)
+}
+Write-Host ("Args  : {0}" -f ($serverArgs -join " "))
+
+if ($DryRun) {
+    Write-Host "[DryRun] Skipping server launch." -ForegroundColor Yellow
+    exit 0
+}
+
+# Prepend binary directory to PATH so sibling DLLs resolve cleanly
+$binDir = Split-Path -Parent $resolved.Exe
+$env:PATH = "$binDir;$env:PATH"
+foreach ($kv in $envVars.GetEnumerator()) {
+    Set-Item -Path "Env:\$($kv.Key)" -Value $kv.Value
+}
+
+$logFile = Join-Path $env:TEMP ("octaquanta-server-{0}.log" -f $Port)
+$errFile = Join-Path $env:TEMP ("octaquanta-server-{0}.err.log" -f $Port)
+Remove-Item $logFile, $errFile -Force -ErrorAction SilentlyContinue
+
+Write-Host ""
+Write-Host "[OctaQuanta] Starting llama-server on http://127.0.0.1:$Port ..." -ForegroundColor Cyan
+$quotedArgs = @($serverArgs | ForEach-Object {
+    if ($_ -match '\s') { '"' + $_ + '"' } else { $_ }
+})
+$proc = Start-Process -FilePath $resolved.Exe `
+    -ArgumentList $quotedArgs `
+    -WorkingDirectory $binDir `
+    -RedirectStandardOutput $logFile `
+    -RedirectStandardError $errFile `
+    -PassThru -NoNewWindow
+
+try {
+    $healthy = $false
+    $healthUrl = "http://127.0.0.1:$Port/health"
+    for ($i = 0; $i -lt 180; $i++) {
+        if ($proc.HasExited) {
+            Write-Host ""
+            Write-Host "[Error] llama-server exited early (code $($proc.ExitCode))." -ForegroundColor Red
+            if (Test-Path $errFile) { Get-Content $errFile -Tail 40 }
+            if (Test-Path $logFile) { Get-Content $logFile -Tail 20 }
+            exit 1
+        }
+        try {
+            $resp = Invoke-WebRequest -Uri $healthUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+            if ($resp.StatusCode -eq 200) {
+                $healthy = $true
+                break
+            }
+        } catch {
+            Start-Sleep -Seconds 1
+        }
+    }
+
+    if (-not $healthy) {
+        Write-Host "[Error] Timed out waiting for llama-server /health." -ForegroundColor Red
+        if (Test-Path $errFile) { Get-Content $errFile -Tail 40 }
+        exit 1
+    }
+
+    $uiUrl = "http://127.0.0.1:$Port"
+    Write-Host "[OctaQuanta] Ready! Chat UI: $uiUrl  |  OpenAI API: $uiUrl/v1" -ForegroundColor Green
+    Write-Host "[OctaQuanta] Press Ctrl+C (or close this window) to stop the server." -ForegroundColor DarkGray
+
+    if (-not $NoBrowser) {
+        Start-Process $uiUrl | Out-Null
+    }
+
+    while (-not $proc.HasExited) {
+        Start-Sleep -Milliseconds 500
+    }
+} finally {
+    if ($proc -and -not $proc.HasExited) {
+        Write-Host ""
+        Write-Host "[OctaQuanta] Stopping llama-server ..." -ForegroundColor Yellow
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        $proc.WaitForExit(5000) | Out-Null
+    }
+}

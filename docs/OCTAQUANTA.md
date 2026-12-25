@@ -96,6 +96,25 @@ Measured on **1× 16 GB AMD Radeon RX 9070 XT (`gfx1201`)** vs **2× RX 9070 XT 
 
 ---
 
+## 1-Click Prebuilt Release & Auto-Detect Launcher
+
+No compiler required on Windows — grab the latest prerelease from **[GitHub Releases (`v0.1.0-experimental`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.1.0-experimental)**:
+
+| Asset | Target Hardware | Contents |
+| --- | --- | --- |
+| `octaquanta-llama-v0.1.0-win-x64-rocm-gfx1201.zip` | AMD Radeon RX 9070 / 9070 XT (`gfx1201`) | `bin/rocm/` (with bundled ROCm runtime DLLs) + `bin/cpu/` AVX2 fallback + 1-click launcher |
+| `octaquanta-llama-v0.1.0-win-x64-cpu-avx2.zip` | Universal Windows x86-64 CPU (AVX2) | `bin/cpu/` + 1-click launcher |
+
+1. Extract the zip anywhere.
+2. Double-click **`Start-OctaQuanta-Chat.bat`**.
+3. The launcher detects your CPU, RAM, and GPU, picks the best backend, lets you choose a local `.gguf` or download any `Qwen4-35B-A3B` variant from Hugging Face (`curl.exe -L -C -` with resume), applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `MTP(2)`, and `-ctk/-ctv q8_0` for `OQ3_HQ` on `<= 16.5 GiB` GPUs), waits for `/health`, and opens `http://127.0.0.1:8080` in your browser.
+
+For source builds (NVIDIA CUDA, older AMD `gfx*` arches, or Linux/macOS):
+- **Windows:** `scripts\octaquanta\octaquanta-build.ps1` (auto-detects VS2022/2019, CMake, Ninja, `nvcc`, or ROCm SDK)
+- **Linux / macOS:** `scripts/octaquanta/octaquanta-launch.sh` (auto-detects NVIDIA/ROCm/Metal/CPU and builds if `llama-server` is missing)
+
+---
+
 ## Building from Source
 
 ### AMD ROCm (Linux)

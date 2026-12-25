@@ -33,7 +33,28 @@ Works generically for **any Dense or MoE model** in `llama.cpp`:
 - **Quantization, GGUF Export & Tooling:** [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta) *(keeps this C/C++/HIP/CUDA fork lean and easy to rebase onto upstream `ggml-org/llama.cpp`)*
 - **Underlying Research & ODC Architecture Paper:** [`mhndayesh/AtomODM-on-demand-construct`](https://github.com/mhndayesh/AtomODM-on-demand-construct)
 
-### Quickstart
+### 1-Click Prebuilt Download (Windows) & Auto-Detect Launcher
+
+No compiler needed on Windows: download a zip from **[GitHub Releases (`v0.1.0-experimental`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.1.0-experimental)**, extract it, and double-click **`Start-OctaQuanta-Chat.bat`**:
+
+- **`octaquanta-llama-v0.1.0-win-x64-rocm-gfx1201.zip`** — AMD Radeon RX 9070 / 9070 XT (`gfx1201`) + built-in CPU (AVX2) fallback
+- **`octaquanta-llama-v0.1.0-win-x64-cpu-avx2.zip`** — Universal x86-64 CPU (AVX2)
+
+The launcher automatically detects your CPU, RAM, and GPU, selects the best backend (`rocm` / `cuda` / `cpu`), lets you pick a local `.gguf` or download any `Qwen4-35B-A3B` variant directly from Hugging Face, applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `MTP(2)`, and `-ctk/-ctv q8_0` for `OQ3_HQ` on 16 GB GPUs), starts `llama-server`, and opens the Web Chat UI in your browser.
+
+On Linux/macOS (or to build from source on Windows for NVIDIA CUDA / other AMD GPUs), use the auto-detect scripts in `scripts/octaquanta/`:
+
+```bash
+# Linux / macOS auto-detect launch (auto-builds if needed)
+./scripts/octaquanta/octaquanta-launch.sh
+```
+
+```powershell
+# Windows source auto-build (auto-detects CUDA / ROCm / CPU)
+.\scripts\octaquanta\octaquanta-build.ps1
+```
+
+### Quickstart (Manual Build)
 
 ```bash
 # Build (AMD ROCm example — see docs/OCTAQUANTA.md for Windows, CUDA, and CPU)
