@@ -685,6 +685,333 @@ void ggml_cuda_dequantize_odce8_2b_f32(const void * vx, float * y, int64_t k, cu
 }
 
 // =========================================================================
+// Tier 2 Codecs: QuIP# E8P12 (47, 70 B/256) & QTIP-2.5/3.0 (48/49, 86/102 B/256)
+// Portable across AMD ROCm/HIP and NVIDIA CUDA (bit-exact with Strata v1.1 S-003)
+// =========================================================================
+
+static __device__ __constant__ int8_t c_odce8_qtip_lut[256] = {
+    -127, -111, -103,  -97,  -93,  -89,  -86,  -83,  -81,  -79,  -77,  -75,  -73,  -71,  -70,  -68,
+     -67,  -65,  -64,  -63,  -62,  -61,  -60,  -59,  -57,  -57,  -56,  -55,  -54,  -53,  -52,  -51,
+     -50,  -49,  -49,  -48,  -47,  -46,  -46,  -45,  -44,  -43,  -43,  -42,  -41,  -41,  -40,  -39,
+     -39,  -38,  -37,  -37,  -36,  -36,  -35,  -34,  -34,  -33,  -33,  -32,  -32,  -31,  -31,  -30,
+     -29,  -29,  -28,  -28,  -27,  -27,  -26,  -26,  -25,  -25,  -24,  -24,  -23,  -23,  -22,  -22,
+     -21,  -21,  -20,  -20,  -19,  -19,  -18,  -18,  -17,  -17,  -17,  -16,  -16,  -15,  -15,  -14,
+     -14,  -13,  -13,  -12,  -12,  -12,  -11,  -11,  -10,  -10,   -9,   -9,   -8,   -8,   -8,   -7,
+      -7,   -6,   -6,   -5,   -5,   -5,   -4,   -4,   -3,   -3,   -2,   -2,   -2,   -1,   -1,    0,
+       0,    1,    1,    2,    2,    2,    3,    3,    4,    4,    5,    5,    5,    6,    6,    7,
+       7,    8,    8,    8,    9,    9,   10,   10,   11,   11,   12,   12,   12,   13,   13,   14,
+      14,   15,   15,   16,   16,   17,   17,   17,   18,   18,   19,   19,   20,   20,   21,   21,
+      22,   22,   23,   23,   24,   24,   25,   25,   26,   26,   27,   27,   28,   28,   29,   29,
+      30,   31,   31,   32,   32,   33,   33,   34,   34,   35,   36,   36,   37,   37,   38,   39,
+      39,   40,   41,   41,   42,   43,   43,   44,   45,   46,   46,   47,   48,   49,   49,   50,
+      51,   52,   53,   54,   55,   56,   57,   57,   59,   60,   61,   62,   63,   64,   65,   67,
+      68,   70,   71,   73,   75,   77,   79,   81,   83,   86,   89,   93,   97,  103,  111,  127
+};
+
+static std::atomic<uint32_t *> g_odce8_e8p12_tab[GGML_CUDA_MAX_DEVICES];
+static std::mutex g_odce8_e8p12_mtx;
+
+static const uint32_t * odce8_get_e8p12_tab(ggml_backend_cuda_context & ctx) {
+    const int dev = ctx.device;
+    uint32_t * p = g_odce8_e8p12_tab[dev].load(std::memory_order_acquire);
+    if (p) return p;
+    std::lock_guard<std::mutex> lk(g_odce8_e8p12_mtx);
+    p = g_odce8_e8p12_tab[dev].load(std::memory_order_relaxed);
+    if (p) return p;
+    struct Cand { int n2; uint8_t v[8]; };
+    Cand cands[1024];
+    int cnt = 0;
+    const uint8_t vals[4] = {1, 3, 5, 7};
+    for (int i0 = 0; i0 < 4; ++i0) for (int i1 = 0; i1 < 4; ++i1) for (int i2 = 0; i2 < 4; ++i2) for (int i3 = 0; i3 < 4; ++i3)
+    for (int i4 = 0; i4 < 4; ++i4) for (int i5 = 0; i5 < 4; ++i5) for (int i6 = 0; i6 < 4; ++i6) for (int i7 = 0; i7 < 4; ++i7) {
+        const int n2 = vals[i0]*vals[i0] + vals[i1]*vals[i1] + vals[i2]*vals[i2] + vals[i3]*vals[i3]
+                     + vals[i4]*vals[i4] + vals[i5]*vals[i5] + vals[i6]*vals[i6] + vals[i7]*vals[i7];
+        if (n2 <= 48 && cnt < 1024) {
+            cands[cnt].n2 = n2;
+            cands[cnt].v[0]=vals[i0]; cands[cnt].v[1]=vals[i1]; cands[cnt].v[2]=vals[i2]; cands[cnt].v[3]=vals[i3];
+            cands[cnt].v[4]=vals[i4]; cands[cnt].v[5]=vals[i5]; cands[cnt].v[6]=vals[i6]; cands[cnt].v[7]=vals[i7];
+            ++cnt;
+        }
+    }
+    std::sort(cands, cands + cnt, [](const Cand & a, const Cand & b) {
+        if (a.n2 != b.n2) return a.n2 < b.n2;
+        for (int j = 0; j < 8; ++j) if (a.v[j] != b.v[j]) return a.v[j] < b.v[j];
+        return false;
+    });
+    uint32_t h_tab[512];
+    for (int i = 0; i < 256; ++i) {
+        uint8_t par = 0;
+        for (int j = 0; j < 8; ++j) par ^= (uint8_t) ((cands[i].v[j] >> 1) & 1u);
+        uint32_t w0 = 0, w1 = 0;
+        std::memcpy(&w0, cands[i].v, 4);
+        std::memcpy(&w1, cands[i].v + 4, 4);
+        h_tab[2 * i] = w0 | ((uint32_t) (par & 1u) << 31);
+        h_tab[2 * i + 1] = w1;
+    }
+    uint32_t * d_tab = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_tab, 2048));
+    CUDA_CHECK(cudaMemcpy(d_tab, h_tab, 2048, cudaMemcpyHostToDevice));
+    g_odce8_e8p12_tab[dev].store(d_tab, std::memory_order_release);
+    return d_tab;
+}
+
+static __device__ __forceinline__ uint32_t odce8_swar_sub4(uint32_t x, uint32_t y) {
+    return ((x | 0x80808080u) - (y & 0x7F7F7F7Fu)) ^ ((x ^ ~y) & 0x80808080u);
+}
+
+static __device__ __forceinline__ uint32_t odce8_ld16_dev(const uint8_t * p) {
+    return (uint32_t) (*reinterpret_cast<const uint16_t *>(p));
+}
+
+static __device__ __forceinline__ uint32_t odce8_qtip_hash_dev(uint32_t u) {
+    uint32_t h = u * 0x9E3779B1u;
+    h ^= (h >> 16);
+    h *= 0x85EBCA6Bu;
+    h ^= (h >> 13);
+    return h;
+}
+
+static __device__ __forceinline__ void odce8_e8p12_decode_lane_i8(
+        const uint8_t * pl, int lane, const uint32_t * tab, uint32_t & w0, uint32_t & w1) {
+    const uint32_t v = odce8_ld16_dev(pl + 2 * lane);
+    const uint32_t idx = v & 0xFFu, flags = v >> 8;
+    const uint32_t sg7 = flags & 0x7Fu;
+    const uint32_t raw0 = tab[idx * 2];
+    const uint32_t m1 = tab[idx * 2 + 1] << 1;
+    const uint32_t par = raw0 >> 31;
+    const uint32_t m0 = (raw0 & 0x7FFFFFFFu) << 1;
+    const uint32_t bit7 = ((uint32_t) __popc(sg7) ^ par) & 1u;
+    const uint32_t sg = sg7 | (bit7 << 7);
+    const uint32_t n0 = (((sg & 15u) * 0x00204081u) & 0x01010101u) * 255u;
+    const uint32_t n1 = ((((sg >> 4) & 15u) * 0x00204081u) & 0x01010101u) * 255u;
+    const uint32_t q0 = odce8_swar_sub4(m0 ^ n0, n0);
+    const uint32_t q1 = odce8_swar_sub4(m1 ^ n1, n1);
+    if (flags & 0x80u) {
+        w0 = q0 - 0x01010101u;
+        w1 = q1 - 0x01010101u;
+    } else {
+        w0 = q0 + 0x01010101u;
+        w1 = q1 + 0x01010101u;
+    }
+}
+
+template <int K>
+static __device__ __forceinline__ void odce8_qtip_decode_lane_i8(
+        const uint8_t * pl, int lane, uint32_t & w0, uint32_t & w1) {
+    uint32_t e[6];
+    if constexpr (K == 5) {
+        uint32_t win;
+        if (lane == 0) {
+            const uint32_t u = odce8_ld16_dev(pl) | (odce8_ld16_dev(pl + 2) << 16);
+            win = (u & 0xFFFFFu) << 10;
+        } else {
+            const int bit0 = lane * 20 - 10, h0 = bit0 >> 4, sh = bit0 & 15;
+            const uint32_t w_lo = odce8_ld16_dev(pl + h0 * 2) | (odce8_ld16_dev(pl + h0 * 2 + 2) << 16);
+            win = (sh <= 2) ? ((w_lo >> sh) & 0x3FFFFFFFu)
+                            : (((w_lo >> sh) | (odce8_ld16_dev(pl + h0 * 2 + 4) << (32 - sh))) & 0x3FFFFFFFu);
+        }
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) e[i] = (win >> (5 * i)) & 0x1Fu;
+    } else {
+        uint64_t win64;
+        if (lane == 0) {
+            const uint32_t u = odce8_ld16_dev(pl) | (odce8_ld16_dev(pl + 2) << 16);
+            win64 = (uint64_t) (u & 0xFFFFFFu) << 12;
+        } else {
+            const int bit0 = lane * 24 - 12, h0 = bit0 >> 4, sh = bit0 & 15;
+            const uint64_t raw = (uint64_t) odce8_ld16_dev(pl + h0 * 2)
+                               | ((uint64_t) odce8_ld16_dev(pl + h0 * 2 + 2) << 16)
+                               | ((uint64_t) odce8_ld16_dev(pl + h0 * 2 + 4) << 32);
+            win64 = raw >> sh;
+        }
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) e[i] = (uint32_t) ((win64 >> (6 * i)) & 0x3Full);
+    }
+    uint32_t lo = 0u, hi = 0u;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const uint32_t u = ((((e[s] << K) | e[s + 1]) & 0xFFu) << K) | e[s + 2];
+        const uint32_t h = odce8_qtip_hash_dev(u);
+        const uint32_t b0 = (uint32_t) (uint8_t) c_odce8_qtip_lut[h & 0xFFu];
+        const uint32_t b1 = (uint32_t) (uint8_t) c_odce8_qtip_lut[(h >> 8) & 0xFFu];
+        if (s < 2) lo |= (b0 << (16 * s)) | (b1 << (16 * s + 8));
+        else       hi |= (b0 << (16 * (s - 2))) | (b1 << (16 * (s - 2) + 8));
+    }
+    w0 = lo;
+    w1 = hi;
+}
+
+template <int TYPE>
+static __host__ __device__ __forceinline__ constexpr int odce8_t2_sb_bytes() {
+    return TYPE == 47 ? 70 : (TYPE == 48 ? 86 : 102);
+}
+
+template <int TYPE>
+static __device__ __forceinline__ void odce8_t2_decode_lane(
+        const uint8_t * pl, int lane, const uint32_t * tab, uint32_t & w0, uint32_t & w1) {
+    if constexpr (TYPE == 47)      odce8_e8p12_decode_lane_i8(pl, lane, tab, w0, w1);
+    else if constexpr (TYPE == 48) odce8_qtip_decode_lane_i8<5>(pl, lane, w0, w1);
+    else                           odce8_qtip_decode_lane_i8<6>(pl, lane, w0, w1);
+}
+
+template <typename T>
+static __device__ __forceinline__ T odce8_from_f32(float v);
+template <> __device__ __forceinline__ float       odce8_from_f32<float>(float v)       { return v; }
+template <> __device__ __forceinline__ half        odce8_from_f32<half>(float v)        { return __float2half(v); }
+template <> __device__ __forceinline__ nv_bfloat16 odce8_from_f32<nv_bfloat16>(float v) { return __float2bfloat16(v); }
+
+template <typename T, int TYPE>
+static __global__ void k_dequant_odce8_t2(
+        const uint8_t * __restrict__ x,
+        T * __restrict__ y,
+        const uint32_t * __restrict__ e8p12_tab,
+        int64_t nb) {
+    __shared__ uint32_t s_tab[512];
+    if constexpr (TYPE == 47) {
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
+        __syncthreads();
+    }
+    const int64_t g = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= nb * 32) return;
+    const int64_t sb = g >> 5;
+    const int lane = (int) (g & 31);
+    const uint8_t * blk = x + sb * odce8_t2_sb_bytes<TYPE>();
+    const float d = __half2float(*reinterpret_cast<const half *>(blk));
+    const float eff = d * ((float) blk[2 + (lane >> 3)] / 255.0f);
+    uint32_t w0 = 0, w1 = 0;
+    odce8_t2_decode_lane<TYPE>(blk + 6, lane, s_tab, w0, w1);
+    T * out = y + g * 8;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        out[j]     = odce8_from_f32<T>((float) (int8_t) ((w0 >> (8 * j)) & 0xFFu) * eff);
+        out[j + 4] = odce8_from_f32<T>((float) (int8_t) ((w1 >> (8 * j)) & 0xFFu) * eff);
+    }
+}
+
+static const uint32_t * odce8_get_e8p12_tab_cur() {
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    uint32_t * p = g_odce8_e8p12_tab[dev].load(std::memory_order_acquire);
+    if (p) return p;
+    std::lock_guard<std::mutex> lk(g_odce8_e8p12_mtx);
+    p = g_odce8_e8p12_tab[dev].load(std::memory_order_relaxed);
+    if (p) return p;
+    struct Cand { int n2; uint8_t v[8]; };
+    Cand cands[1024]; int cnt = 0;
+    const uint8_t vals[4] = {1, 3, 5, 7};
+    for (int i0=0;i0<4;++i0) for (int i1=0;i1<4;++i1) for (int i2=0;i2<4;++i2) for (int i3=0;i3<4;++i3)
+    for (int i4=0;i4<4;++i4) for (int i5=0;i5<4;++i5) for (int i6=0;i6<4;++i6) for (int i7=0;i7<4;++i7) {
+        const int n2 = vals[i0]*vals[i0]+vals[i1]*vals[i1]+vals[i2]*vals[i2]+vals[i3]*vals[i3]
+                     + vals[i4]*vals[i4]+vals[i5]*vals[i5]+vals[i6]*vals[i6]+vals[i7]*vals[i7];
+        if (n2 <= 48 && cnt < 1024) {
+            cands[cnt].n2 = n2;
+            cands[cnt].v[0]=vals[i0]; cands[cnt].v[1]=vals[i1]; cands[cnt].v[2]=vals[i2]; cands[cnt].v[3]=vals[i3];
+            cands[cnt].v[4]=vals[i4]; cands[cnt].v[5]=vals[i5]; cands[cnt].v[6]=vals[i6]; cands[cnt].v[7]=vals[i7];
+            ++cnt;
+        }
+    }
+    std::sort(cands, cands + cnt, [](const Cand & a, const Cand & b) {
+        if (a.n2 != b.n2) return a.n2 < b.n2;
+        for (int j=0;j<8;++j) if (a.v[j] != b.v[j]) return a.v[j] < b.v[j];
+        return false;
+    });
+    uint32_t h_tab[512];
+    for (int i=0;i<256;++i) {
+        uint8_t par = 0; for (int j=0;j<8;++j) par ^= (uint8_t)((cands[i].v[j]>>1)&1u);
+        uint32_t w0=0,w1=0; std::memcpy(&w0,cands[i].v,4); std::memcpy(&w1,cands[i].v+4,4);
+        h_tab[2*i] = w0 | ((uint32_t)(par&1u)<<31); h_tab[2*i+1] = w1;
+    }
+    uint32_t * d_tab = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_tab, 2048));
+    CUDA_CHECK(cudaMemcpy(d_tab, h_tab, 2048, cudaMemcpyHostToDevice));
+    g_odce8_e8p12_tab[dev].store(d_tab, std::memory_order_release);
+    return d_tab;
+}
+
+void ggml_cuda_dequantize_odce8_e8p12_f16(const void * vx, half * y, int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_ODCE8_SB;
+    k_dequant_odce8_t2<half, 47><<<(nb * 32 + 255) / 256, 256, 0, stream>>>((const uint8_t *) vx, y, odce8_get_e8p12_tab_cur(), nb);
+}
+void ggml_cuda_dequantize_odce8_qtip25_f16(const void * vx, half * y, int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_ODCE8_SB;
+    k_dequant_odce8_t2<half, 48><<<(nb * 32 + 255) / 256, 256, 0, stream>>>((const uint8_t *) vx, y, nullptr, nb);
+}
+void ggml_cuda_dequantize_odce8_qtip30_f16(const void * vx, half * y, int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_ODCE8_SB;
+    k_dequant_odce8_t2<half, 49><<<(nb * 32 + 255) / 256, 256, 0, stream>>>((const uint8_t *) vx, y, nullptr, nb);
+}
+void ggml_cuda_dequantize_odce8_e8p12_bf16(const void * vx, nv_bfloat16 * y, int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_ODCE8_SB;
+    k_dequant_odce8_t2<nv_bfloat16, 47><<<(nb * 32 + 255) / 256, 256, 0, stream>>>((const uint8_t *) vx, y, odce8_get_e8p12_tab_cur(), nb);
+}
+void ggml_cuda_dequantize_odce8_qtip25_bf16(const void * vx, nv_bfloat16 * y, int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_ODCE8_SB;
+    k_dequant_odce8_t2<nv_bfloat16, 48><<<(nb * 32 + 255) / 256, 256, 0, stream>>>((const uint8_t *) vx, y, nullptr, nb);
+}
+void ggml_cuda_dequantize_odce8_qtip30_bf16(const void * vx, nv_bfloat16 * y, int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_ODCE8_SB;
+    k_dequant_odce8_t2<nv_bfloat16, 49><<<(nb * 32 + 255) / 256, 256, 0, stream>>>((const uint8_t *) vx, y, nullptr, nb);
+}
+void ggml_cuda_dequantize_odce8_e8p12_f32(const void * vx, float * y, int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_ODCE8_SB;
+    k_dequant_odce8_t2<float, 47><<<(nb * 32 + 255) / 256, 256, 0, stream>>>((const uint8_t *) vx, y, odce8_get_e8p12_tab_cur(), nb);
+}
+void ggml_cuda_dequantize_odce8_qtip25_f32(const void * vx, float * y, int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_ODCE8_SB;
+    k_dequant_odce8_t2<float, 48><<<(nb * 32 + 255) / 256, 256, 0, stream>>>((const uint8_t *) vx, y, nullptr, nb);
+}
+void ggml_cuda_dequantize_odce8_qtip30_f32(const void * vx, float * y, int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_ODCE8_SB;
+    k_dequant_odce8_t2<float, 49><<<(nb * 32 + 255) / 256, 256, 0, stream>>>((const uint8_t *) vx, y, nullptr, nb);
+}
+
+template <int TYPE>
+static __global__ void __launch_bounds__(128) k_odce8_t2_mul_mat_vec(
+        const uint8_t * __restrict__ W,
+        const float   * __restrict__ x,
+        const uint32_t * __restrict__ e8p12_tab,
+        float * __restrict__ dst,
+        int M, int K) {
+    __shared__ uint32_t s_tab[512];
+    if constexpr (TYPE == 47) {
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
+        __syncthreads();
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * 4 + warp;
+    const int tok = blockIdx.y;
+    if (row >= M) return;
+    const int nsb = K / QK_ODCE8_SB;
+    constexpr int SB = odce8_t2_sb_bytes<TYPE>();
+    const uint8_t * rp = W + (size_t) row * nsb * SB;
+    const float * xt = x + (size_t) tok * K;
+    float acc = 0.0f;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t * blk = rp + (size_t) sb * SB;
+        const float d = __half2float(*reinterpret_cast<const half *>(blk));
+        const float eff = d * ((float) blk[2 + (lane >> 3)] / 255.0f);
+        uint32_t w0 = 0, w1 = 0;
+        odce8_t2_decode_lane<TYPE>(blk + 6, lane, s_tab, w0, w1);
+        const float4 xa = *reinterpret_cast<const float4 *>(xt + sb * 256 + lane * 8);
+        const float4 xb = *reinterpret_cast<const float4 *>(xt + sb * 256 + lane * 8 + 4);
+        float s = 0.0f;
+        s = fmaf((float) (int8_t) (w0),       xa.x, s);
+        s = fmaf((float) (int8_t) (w0 >> 8),  xa.y, s);
+        s = fmaf((float) (int8_t) (w0 >> 16), xa.z, s);
+        s = fmaf((float) (int8_t) (w0 >> 24), xa.w, s);
+        s = fmaf((float) (int8_t) (w1),       xb.x, s);
+        s = fmaf((float) (int8_t) (w1 >> 8),  xb.y, s);
+        s = fmaf((float) (int8_t) (w1 >> 16), xb.z, s);
+        s = fmaf((float) (int8_t) (w1 >> 24), xb.w, s);
+        acc = fmaf(eff, s, acc);
+    }
+    #pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) acc += odce8_shfl_xor(acc, o);
+    if (lane == 0) dst[(size_t) tok * M + row] = acc;
+}
+
+// =========================================================================
 // Kernel 2: Register-Only Dense ODCE8 GEMV (ncols_dst <= 8)
 // 4 warps/block (128 threads), 1 warp (32 lanes) per output row, LDS x cache
 // =========================================================================
@@ -824,6 +1151,24 @@ void ggml_cuda_op_odce8_mul_mat_vec(
     dim3 grid((M + 3) / 4, T, 1);
     dim3 block(128, 1, 1);
     cudaStream_t stream = ctx.stream();
+    if (src0->type == GGML_TYPE_ODCE8_E8P12) {
+        k_odce8_t2_mul_mat_vec<47><<<grid, block, 0, stream>>>(
+            (const uint8_t *) src0->data, (const float *) src1->data, odce8_get_e8p12_tab(ctx), (float *) dst->data, M, K);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (src0->type == GGML_TYPE_ODCE8_QTIP25) {
+        k_odce8_t2_mul_mat_vec<48><<<grid, block, 0, stream>>>(
+            (const uint8_t *) src0->data, (const float *) src1->data, nullptr, (float *) dst->data, M, K);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (src0->type == GGML_TYPE_ODCE8_QTIP30) {
+        k_odce8_t2_mul_mat_vec<49><<<grid, block, 0, stream>>>(
+            (const uint8_t *) src0->data, (const float *) src1->data, nullptr, (float *) dst->data, M, K);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (src0->type == GGML_TYPE_ODCE8_2B) {
         const uint64_t * lut2b = odce8_get_2b_lut(ctx);
         k_odce8_mul_mat_vec<true><<<grid, block, 0, stream>>>(
@@ -2722,6 +3067,9 @@ bool ggml_cuda_op_odce8_f32_gemm_wmma(
     if (!odce8_is_rdna4_dev(ctx)) {
         return false;
     }
+    if (src0->type != GGML_TYPE_ODCE8_3B && src0->type != GGML_TYPE_ODCE8_2B) {
+        return false;
+    }
     const int K = (int) src0->ne[0];
     const int M = (int) src0->ne[1];
     const int T = (int) src1->ne[1];
@@ -2805,6 +3153,9 @@ bool ggml_cuda_op_odce8_f16_gemm_wmma(
     if (!odce8_is_rdna4_dev(ctx)) {
         return false;
     }
+    if (src0->type != GGML_TYPE_ODCE8_3B && src0->type != GGML_TYPE_ODCE8_2B) {
+        return false;
+    }
     const int K = (int) src0->ne[0];
     const int M = (int) src0->ne[1];
     const int T = (int) src1->ne[1];
@@ -2822,6 +3173,9 @@ bool ggml_cuda_op_odce8_mul_mat_wmma(
         const ggml_tensor * src1,
         ggml_tensor * dst) {
     if (!odce8_is_rdna4_dev(ctx)) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_ODCE8_3B && src0->type != GGML_TYPE_ODCE8_2B) {
         return false;
     }
     const int K = (int) src0->ne[0];
@@ -3059,6 +3413,142 @@ static __global__ void __launch_bounds__(128) k_odce8_moe_down_grouped(
     }
 }
 
+static inline bool odce8_is_tier2_type(ggml_type t) {
+    return t == GGML_TYPE_ODCE8_E8P12 || t == GGML_TYPE_ODCE8_QTIP25 || t == GGML_TYPE_ODCE8_QTIP30;
+}
+
+static __device__ __forceinline__ float odce8_any_row_dot_dev(
+        int ggml_t, const uint8_t * row_ptr, int K, const float * x,
+        const uint32_t * s_e8p12, int lane) {
+    float acc = 0.0f;
+    if (ggml_t == 47 || ggml_t == 48 || ggml_t == 49) {
+        const int nsb = K / QK_ODCE8_SB;
+        const int sb_bytes = (ggml_t == 47) ? 70 : (ggml_t == 48 ? 86 : 102);
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t * blk = row_ptr + (size_t) sb * sb_bytes;
+            const float d = __half2float(*reinterpret_cast<const half *>(blk));
+            const float eff = d * ((float) blk[2 + (lane >> 3)] / 255.0f);
+            uint32_t w0 = 0, w1 = 0;
+            if (ggml_t == 47)      odce8_e8p12_decode_lane_i8(blk + 6, lane, s_e8p12, w0, w1);
+            else if (ggml_t == 48) odce8_qtip_decode_lane_i8<5>(blk + 6, lane, w0, w1);
+            else                   odce8_qtip_decode_lane_i8<6>(blk + 6, lane, w0, w1);
+            const float4 xa = *reinterpret_cast<const float4 *>(x + sb * 256 + lane * 8);
+            const float4 xb = *reinterpret_cast<const float4 *>(x + sb * 256 + lane * 8 + 4);
+            float s = 0.0f;
+            s = fmaf((float) (int8_t) (w0),       xa.x, s);
+            s = fmaf((float) (int8_t) (w0 >> 8),  xa.y, s);
+            s = fmaf((float) (int8_t) (w0 >> 16), xa.z, s);
+            s = fmaf((float) (int8_t) (w0 >> 24), xa.w, s);
+            s = fmaf((float) (int8_t) (w1),       xb.x, s);
+            s = fmaf((float) (int8_t) (w1 >> 8),  xb.y, s);
+            s = fmaf((float) (int8_t) (w1 >> 16), xb.z, s);
+            s = fmaf((float) (int8_t) (w1 >> 24), xb.w, s);
+            acc = fmaf(eff, s, acc);
+        }
+    } else if (ggml_t == 44) {
+        const int n_blk = K / QK_ODCE8;
+        for (int b = 0; b < n_blk; ++b) {
+            const uint8_t * blk = row_ptr + (size_t) b * 194;
+            const float d = __half2float(*reinterpret_cast<const half *>(blk));
+            for (int sub = lane; sub < 64; sub += 32) {
+                float p[8];
+                odce8_decode_3bytes_dev(blk[2 + sub * 3], blk[2 + sub * 3 + 1], blk[2 + sub * 3 + 2], p);
+                const float * xb = x + b * QK_ODCE8 + sub * 8;
+                float s = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) s = fmaf(p[j], xb[j], s);
+                acc = fmaf(d, s, acc);
+            }
+        }
+    } else { // 45
+        const int n_blk = K / QK_ODCE8;
+        for (int b = 0; b < n_blk; ++b) {
+            const uint8_t * blk = row_ptr + (size_t) b * 130;
+            const float d = __half2float(*reinterpret_cast<const half *>(blk));
+            for (int sub = lane; sub < 64; sub += 32) {
+                float p[8];
+                odce8_decode_2bytes_dev(blk[2 + sub * 2], blk[2 + sub * 2 + 1], p);
+                const float * xb = x + b * QK_ODCE8 + sub * 8;
+                float s = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) s = fmaf(p[j], xb[j], s);
+                acc = fmaf(d, s, acc);
+            }
+        }
+    }
+    return odce8_warp_sum(acc);
+}
+
+static __global__ void __launch_bounds__(128) k_odce8_t2_moe_gate_up(
+        const uint8_t * __restrict__ g3, const uint8_t * __restrict__ u3,
+        const uint8_t * __restrict__ g2, const uint8_t * __restrict__ u2,
+        int tg3, int tu3, int tg2, int tu2,
+        size_t rb_g3, size_t rb_u3, size_t rb_g2, size_t rb_u2,
+        const float * __restrict__ x_rot, const int32_t * __restrict__ ids,
+        const uint32_t * __restrict__ e8p12_tab,
+        float * __restrict__ gu_out,
+        int n_hot, int H, int I, int K, int T, int id_stride, int id_offset) {
+    __shared__ uint32_t s_tab[512];
+    if (e8p12_tab) {
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
+        __syncthreads();
+    }
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 4 + warp;
+    if (row >= I) return;
+    const int z  = blockIdx.y;
+    const int is_up = (z >= K);
+    const int k  = is_up ? (z - K) : z;
+    const int t  = blockIdx.z;
+    const int32_t e = ids[(size_t) t * id_stride + id_offset + k];
+    const size_t kt = (size_t) K * T;
+    const size_t out_idx = (is_up ? kt : 0) + (size_t) (t * K + k) * I + row;
+    if (e < 0) { if (lane == 0) gu_out[out_idx] = 0.0f; return; }
+    const bool is_cold = (e >= n_hot && g2 != nullptr);
+    const int slot_e = is_cold ? (e - n_hot) : e;
+    const uint8_t * w_ptr = is_cold
+        ? ((is_up ? u2 : g2) + ((size_t) slot_e * I + row) * (is_up ? rb_u2 : rb_g2))
+        : ((is_up ? u3 : g3) + ((size_t) slot_e * I + row) * (is_up ? rb_u3 : rb_g3));
+    const int wt = is_cold ? (is_up ? tu2 : tg2) : (is_up ? tu3 : tg3);
+    const float v = odce8_any_row_dot_dev(wt, w_ptr, H, x_rot + (size_t) t * H, s_tab, lane);
+    if (lane == 0) gu_out[out_idx] = v;
+}
+
+static __global__ void __launch_bounds__(128) k_odce8_t2_moe_down_accum(
+        const uint8_t * __restrict__ d3, const uint8_t * __restrict__ d2,
+        int td3, int td2, size_t rb_d3, size_t rb_d2,
+        const float * __restrict__ act_rot, const int32_t * __restrict__ ids, const float * __restrict__ wts,
+        const uint32_t * __restrict__ e8p12_tab,
+        float * __restrict__ out,
+        int n_hot, int H, int I, int K, int id_stride, int id_offset, int wt_stride, int wt_offset) {
+    __shared__ uint32_t s_tab[512];
+    if (e8p12_tab) {
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
+        __syncthreads();
+    }
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 4 + warp;
+    const int t    = blockIdx.y;
+    if (row >= H) return;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        const int32_t e = ids[(size_t) t * id_stride + id_offset + k];
+        if (e < 0) continue;
+        const float wk = wts[(size_t) t * wt_stride + wt_offset + k];
+        const bool is_cold = (e >= n_hot && d2 != nullptr);
+        const int slot_e = is_cold ? (e - n_hot) : e;
+        const uint8_t * w_ptr = is_cold
+            ? (d2 + ((size_t) slot_e * H + row) * rb_d2)
+            : (d3 + ((size_t) slot_e * H + row) * rb_d3);
+        const int wt = is_cold ? td2 : td3;
+        const float v = odce8_any_row_dot_dev(wt, w_ptr, I, act_rot + (size_t) (t * K + k) * I, s_tab, lane);
+        acc = fmaf(wk, v, acc);
+    }
+    if (lane == 0) out[(size_t) t * H + row] = acc;
+}
+
 void ggml_cuda_op_odce8_moe_gate_up(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * g3    = dst->src[0];
     const ggml_tensor * u3    = dst->src[1];
@@ -3066,6 +3556,29 @@ void ggml_cuda_op_odce8_moe_gate_up(ggml_backend_cuda_context & ctx, ggml_tensor
     const ggml_tensor * ids   = dst->src[3];
     const ggml_tensor * g2    = dst->src[4];
     const ggml_tensor * u2    = dst->src[5];
+
+    if (odce8_is_tier2_type(g3->type) || odce8_is_tier2_type(u3->type) ||
+        (g2 && odce8_is_tier2_type(g2->type)) || (u2 && odce8_is_tier2_type(u2->type))) {
+        const bool packed = (ids->type == GGML_TYPE_F32);
+        const int H = (int) g3->ne[0], I = (int) g3->ne[1], n_hot = (int) g3->ne[2];
+        const int K = packed ? (int) (ids->ne[0] / 2) : (int) ids->ne[0];
+        const int T = (int) ids->ne[1];
+        const int id_stride = packed ? (2 * K) : K, id_offset = packed ? K : 0;
+        const bool need_e12 = (g3->type == GGML_TYPE_ODCE8_E8P12 || u3->type == GGML_TYPE_ODCE8_E8P12 ||
+                               (g2 && g2->type == GGML_TYPE_ODCE8_E8P12) || (u2 && u2->type == GGML_TYPE_ODCE8_E8P12));
+        const uint32_t * e12 = need_e12 ? odce8_get_e8p12_tab(ctx) : nullptr;
+        dim3 grid((I + 3) / 4, 2 * K, T);
+        k_odce8_t2_moe_gate_up<<<grid, 128, 0, ctx.stream()>>>(
+            (const uint8_t *) g3->data, (const uint8_t *) u3->data,
+            g2 ? (const uint8_t *) g2->data : nullptr, u2 ? (const uint8_t *) u2->data : nullptr,
+            (int) g3->type, (int) u3->type, g2 ? (int) g2->type : 0, u2 ? (int) u2->type : 0,
+            ggml_row_size(g3->type, H), ggml_row_size(u3->type, H),
+            g2 ? ggml_row_size(g2->type, H) : 0, u2 ? ggml_row_size(u2->type, H) : 0,
+            (const float *) x_rot->data, (const int32_t *) ids->data, e12, (float *) dst->data,
+            n_hot, H, I, K, T, id_stride, id_offset);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     const bool packed = (ids->type == GGML_TYPE_F32);
     const int H = (int) g3->ne[0];
@@ -3281,6 +3794,26 @@ void ggml_cuda_op_odce8_moe_down_accum(ggml_backend_cuda_context & ctx, ggml_ten
     const ggml_tensor * ids     = dst->src[2];
     const ggml_tensor * weights = dst->src[3];
     const ggml_tensor * d2      = dst->src[4];
+
+    if (odce8_is_tier2_type(d3->type) || (d2 && odce8_is_tier2_type(d2->type))) {
+        const bool packed = (ids->type == GGML_TYPE_F32);
+        const int I = (int) d3->ne[0], H = (int) d3->ne[1], n_hot = (int) d3->ne[2];
+        const int K = packed ? (int) (ids->ne[0] / 2) : (int) ids->ne[0];
+        const int T = (int) ids->ne[1];
+        const int id_stride = packed ? (2 * K) : K, id_offset = packed ? K : 0;
+        const int wt_stride = packed ? (2 * K) : K, wt_offset = 0;
+        const bool need_e12 = (d3->type == GGML_TYPE_ODCE8_E8P12 || (d2 && d2->type == GGML_TYPE_ODCE8_E8P12));
+        const uint32_t * e12 = need_e12 ? odce8_get_e8p12_tab(ctx) : nullptr;
+        dim3 grid((H + 3) / 4, T, 1);
+        k_odce8_t2_moe_down_accum<<<grid, 128, 0, ctx.stream()>>>(
+            (const uint8_t *) d3->data, d2 ? (const uint8_t *) d2->data : nullptr,
+            (int) d3->type, d2 ? (int) d2->type : 0,
+            ggml_row_size(d3->type, I), d2 ? ggml_row_size(d2->type, I) : 0,
+            (const float *) act_rot->data, (const int32_t *) ids->data, (const float *) weights->data,
+            e12, (float *) dst->data, n_hot, H, I, K, id_stride, id_offset, wt_stride, wt_offset);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     const bool packed = (ids->type == GGML_TYPE_F32);
     const int I = (int) d3->ne[0];

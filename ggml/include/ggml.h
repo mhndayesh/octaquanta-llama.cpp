@@ -263,6 +263,9 @@ extern "C" {
         GGML_TYPE_ODCE8_3B     = 44, // E8/8E8 3-bit Voronoi lattice (QK=512, 194 B)
         GGML_TYPE_ODCE8_2B     = 45, // E8/4E8 2-bit Voronoi lattice (QK=512, 130 B)
         GGML_TYPE_ODCE8_3B_128 = 46, // E8/8E8 3-bit Voronoi lattice + 128-pt RHT_inv (QK=128, 50 B)
+        GGML_TYPE_ODCE8_E8P12  = 47, // QuIP# E8P12 2.0-bit Gaussian lattice (QK=256, 70 B)
+        GGML_TYPE_ODCE8_QTIP25 = 48, // QTIP 2.5-bit Trellis-Coded Quantization (QK=256, 86 B)
+        GGML_TYPE_ODCE8_QTIP30 = 49, // QTIP 3.0-bit Trellis-Coded Quantization (QK=256, 102 B)
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };

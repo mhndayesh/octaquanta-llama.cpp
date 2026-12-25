@@ -2821,6 +2821,162 @@ void quantize_row_odce8_3b_128_ref(const float * GGML_RESTRICT x, block_odce8_3b
     GGML_ABORT("quantize_row_odce8_3b_128_ref not used (export packed ODCE8 directly)");
 }
 
+// ====================== Tier 2: QuIP# E8P12 (47) & QTIP-2.5/3.0 (48/49)
+
+static const int8_t g_odce8_qtip_lut[256] = {
+    -127, -111, -103,  -97,  -93,  -89,  -86,  -83,  -81,  -79,  -77,  -75,  -73,  -71,  -70,  -68,
+     -67,  -65,  -64,  -63,  -62,  -61,  -60,  -59,  -57,  -57,  -56,  -55,  -54,  -53,  -52,  -51,
+     -50,  -49,  -49,  -48,  -47,  -46,  -46,  -45,  -44,  -43,  -43,  -42,  -41,  -41,  -40,  -39,
+     -39,  -38,  -37,  -37,  -36,  -36,  -35,  -34,  -34,  -33,  -33,  -32,  -32,  -31,  -31,  -30,
+     -29,  -29,  -28,  -28,  -27,  -27,  -26,  -26,  -25,  -25,  -24,  -24,  -23,  -23,  -22,  -22,
+     -21,  -21,  -20,  -20,  -19,  -19,  -18,  -18,  -17,  -17,  -17,  -16,  -16,  -15,  -15,  -14,
+     -14,  -13,  -13,  -12,  -12,  -12,  -11,  -11,  -10,  -10,   -9,   -9,   -8,   -8,   -8,   -7,
+      -7,   -6,   -6,   -5,   -5,   -5,   -4,   -4,   -3,   -3,   -2,   -2,   -2,   -1,   -1,    0,
+       0,    1,    1,    2,    2,    2,    3,    3,    4,    4,    5,    5,    5,    6,    6,    7,
+       7,    8,    8,    8,    9,    9,   10,   10,   11,   11,   12,   12,   12,   13,   13,   14,
+      14,   15,   15,   16,   16,   17,   17,   17,   18,   18,   19,   19,   20,   20,   21,   21,
+      22,   22,   23,   23,   24,   24,   25,   25,   26,   26,   27,   27,   28,   28,   29,   29,
+      30,   31,   31,   32,   32,   33,   33,   34,   34,   35,   36,   36,   37,   37,   38,   39,
+      39,   40,   41,   41,   42,   43,   43,   44,   45,   46,   46,   47,   48,   49,   49,   50,
+      51,   52,   53,   54,   55,   56,   57,   57,   59,   60,   61,   62,   63,   64,   65,   67,
+      68,   70,   71,   73,   75,   77,   79,   81,   83,   86,   89,   93,   97,  103,  111,  127
+};
+
+static uint8_t g_e8p12_cb[2048];
+static uint8_t g_e8p12_par[256];
+static int g_e8p12_init = 0;
+
+typedef struct { int n2; uint8_t v[8]; } odce8_e12_cand_t;
+
+static int odce8_e12_cmp(const void * a, const void * b) {
+    const odce8_e12_cand_t * x = (const odce8_e12_cand_t *) a;
+    const odce8_e12_cand_t * y = (const odce8_e12_cand_t *) b;
+    if (x->n2 != y->n2) return x->n2 - y->n2;
+    for (int j = 0; j < 8; ++j) if (x->v[j] != y->v[j]) return (int) x->v[j] - (int) y->v[j];
+    return 0;
+}
+
+static void odce8_e8p12_init(void) {
+    if (g_e8p12_init) return;
+    odce8_e12_cand_t cands[1024];
+    int cnt = 0;
+    const uint8_t vals[4] = {1, 3, 5, 7};
+    for (int i0 = 0; i0 < 4; ++i0) for (int i1 = 0; i1 < 4; ++i1) for (int i2 = 0; i2 < 4; ++i2) for (int i3 = 0; i3 < 4; ++i3)
+    for (int i4 = 0; i4 < 4; ++i4) for (int i5 = 0; i5 < 4; ++i5) for (int i6 = 0; i6 < 4; ++i6) for (int i7 = 0; i7 < 4; ++i7) {
+        const int n2 = vals[i0]*vals[i0] + vals[i1]*vals[i1] + vals[i2]*vals[i2] + vals[i3]*vals[i3]
+                     + vals[i4]*vals[i4] + vals[i5]*vals[i5] + vals[i6]*vals[i6] + vals[i7]*vals[i7];
+        if (n2 <= 48 && cnt < 1024) {
+            cands[cnt].n2 = n2;
+            cands[cnt].v[0] = vals[i0]; cands[cnt].v[1] = vals[i1]; cands[cnt].v[2] = vals[i2]; cands[cnt].v[3] = vals[i3];
+            cands[cnt].v[4] = vals[i4]; cands[cnt].v[5] = vals[i5]; cands[cnt].v[6] = vals[i6]; cands[cnt].v[7] = vals[i7];
+            ++cnt;
+        }
+    }
+    qsort(cands, (size_t) cnt, sizeof(odce8_e12_cand_t), odce8_e12_cmp);
+    for (int i = 0; i < 256; ++i) {
+        uint8_t p = 0;
+        for (int j = 0; j < 8; ++j) {
+            g_e8p12_cb[i * 8 + j] = cands[i].v[j];
+            p ^= (uint8_t) ((cands[i].v[j] >> 1) & 1u);
+        }
+        g_e8p12_par[i] = p;
+    }
+    g_e8p12_init = 1;
+}
+
+static inline uint32_t odce8_qtip_hash_cpu(uint32_t u) {
+    uint32_t h = u * 0x9E3779B1u;
+    h ^= (h >> 16);
+    h *= 0x85EBCA6Bu;
+    h ^= (h >> 13);
+    return h;
+}
+
+static inline uint32_t odce8_qtip_edge_cpu(const uint8_t * pl, int K, int t) {
+    if (t < 0) return 0u;
+    if (K == 5) {
+        const int o = (t >> 3) * 5;
+        const uint64_t v = (uint64_t) pl[o] | ((uint64_t) pl[o + 1] << 8) | ((uint64_t) pl[o + 2] << 16)
+                         | ((uint64_t) pl[o + 3] << 24) | ((uint64_t) pl[o + 4] << 32);
+        return (uint32_t) ((v >> (5 * (t & 7))) & 0x1Full);
+    }
+    const int o = (t >> 2) * 3;
+    const uint32_t v = (uint32_t) pl[o] | ((uint32_t) pl[o + 1] << 8) | ((uint32_t) pl[o + 2] << 16);
+    return (v >> (6 * (t & 3))) & 0x3Fu;
+}
+
+void dequantize_row_odce8_e8p12(const block_odce8_e8p12 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_ODCE8_SB == 0);
+    odce8_e8p12_init();
+    const int64_t nb = k / QK_ODCE8_SB;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float d = GGML_FP16_TO_FP32(x[b].d);
+        const uint8_t * sub = x[b].sub;
+        const uint8_t * pl = x[b].qs;
+        for (int l = 0; l < 32; ++l) {
+            const float eff = d * ((float) sub[l >> 3] / 255.0f);
+            const int idx = pl[2 * l];
+            const uint8_t flags = pl[2 * l + 1];
+            const uint32_t sg7 = flags & 0x7Fu;
+            uint32_t pc = 0;
+            for (int bit = 0; bit < 7; ++bit) pc += (sg7 >> bit) & 1u;
+            const uint32_t sg = sg7 | (((pc ^ (uint32_t) g_e8p12_par[idx]) & 1u) << 7);
+            const int shift = (flags & 0x80u) ? -1 : 1;
+            for (int j = 0; j < 8; ++j) {
+                const int m2 = 2 * (int) g_e8p12_cb[idx * 8 + j];
+                const int q = (((sg >> j) & 1u) ? -m2 : m2) + shift;
+                y[b * QK_ODCE8_SB + l * 8 + j] = (float) q * eff;
+            }
+        }
+    }
+}
+
+static void dequantize_row_odce8_qtip_impl(const uint8_t * raw, int sb_bytes, int K, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_ODCE8_SB == 0);
+    const int64_t nb = k / QK_ODCE8_SB;
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw + (size_t) b * (size_t) sb_bytes;
+        ggml_half dh;
+        memcpy(&dh, blk, 2);
+        const float d = GGML_FP16_TO_FP32(dh);
+        const uint8_t * sub = blk + 2;
+        const uint8_t * pl = blk + 6;
+        for (int t = 0; t < 128; ++t) {
+            const float eff = d * ((float) sub[t >> 5] / 255.0f);
+            const uint32_t e0 = odce8_qtip_edge_cpu(pl, K, t - 2);
+            const uint32_t e1 = odce8_qtip_edge_cpu(pl, K, t - 1);
+            const uint32_t e2 = odce8_qtip_edge_cpu(pl, K, t);
+            const uint32_t u = ((((e0 << K) | e1) & 0xFFu) << K) | e2;
+            const uint32_t h = odce8_qtip_hash_cpu(u);
+            y[b * QK_ODCE8_SB + 2 * t + 0] = (float) g_odce8_qtip_lut[h & 0xFFu] * eff;
+            y[b * QK_ODCE8_SB + 2 * t + 1] = (float) g_odce8_qtip_lut[(h >> 8) & 0xFFu] * eff;
+        }
+    }
+}
+
+void dequantize_row_odce8_qtip25(const block_odce8_qtip25 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_odce8_qtip_impl((const uint8_t *) x, (int) sizeof(block_odce8_qtip25), 5, y, k);
+}
+
+void dequantize_row_odce8_qtip30(const block_odce8_qtip30 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_odce8_qtip_impl((const uint8_t *) x, (int) sizeof(block_odce8_qtip30), 6, y, k);
+}
+
+void quantize_row_odce8_e8p12_ref(const float * GGML_RESTRICT x, block_odce8_e8p12 * GGML_RESTRICT y, int64_t k) {
+    (void) x; (void) y; (void) k;
+    GGML_ABORT("quantize_row_odce8_e8p12_ref not used (export packed E8P12 directly)");
+}
+
+void quantize_row_odce8_qtip25_ref(const float * GGML_RESTRICT x, block_odce8_qtip25 * GGML_RESTRICT y, int64_t k) {
+    (void) x; (void) y; (void) k;
+    GGML_ABORT("quantize_row_odce8_qtip25_ref not used (export packed QTIP-2.5 directly)");
+}
+
+void quantize_row_odce8_qtip30_ref(const float * GGML_RESTRICT x, block_odce8_qtip30 * GGML_RESTRICT y, int64_t k) {
+    (void) x; (void) y; (void) k;
+    GGML_ABORT("quantize_row_odce8_qtip30_ref not used (export packed QTIP-3.0 directly)");
+}
+
 // ====================== "True" 2-bit (de)-quantization
 
 void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
@@ -6046,6 +6202,18 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_ODCE8_3B_128:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_odce8_3b_128, data, nb);
+            } break;
+        case GGML_TYPE_ODCE8_E8P12:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_odce8_e8p12, data, nb);
+            } break;
+        case GGML_TYPE_ODCE8_QTIP25:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_odce8_qtip25, data, nb);
+            } break;
+        case GGML_TYPE_ODCE8_QTIP30:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_odce8_qtip30, data, nb);
             } break;
         case GGML_TYPE_IQ1_S:
             {

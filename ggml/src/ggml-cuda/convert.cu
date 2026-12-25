@@ -587,6 +587,12 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return ggml_cuda_dequantize_odce8_3b_bf16;
         case GGML_TYPE_ODCE8_2B:
             return ggml_cuda_dequantize_odce8_2b_bf16;
+        case GGML_TYPE_ODCE8_E8P12:
+            return ggml_cuda_dequantize_odce8_e8p12_bf16;
+        case GGML_TYPE_ODCE8_QTIP25:
+            return ggml_cuda_dequantize_odce8_qtip25_bf16;
+        case GGML_TYPE_ODCE8_QTIP30:
+            return ggml_cuda_dequantize_odce8_qtip30_bf16;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_F32:
@@ -657,6 +663,12 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return ggml_cuda_dequantize_odce8_3b_f16;
         case GGML_TYPE_ODCE8_2B:
             return ggml_cuda_dequantize_odce8_2b_f16;
+        case GGML_TYPE_ODCE8_E8P12:
+            return ggml_cuda_dequantize_odce8_e8p12_f16;
+        case GGML_TYPE_ODCE8_QTIP25:
+            return ggml_cuda_dequantize_odce8_qtip25_f16;
+        case GGML_TYPE_ODCE8_QTIP30:
+            return ggml_cuda_dequantize_odce8_qtip30_f16;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_F32:
@@ -724,6 +736,12 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return ggml_cuda_dequantize_odce8_3b_f32;
         case GGML_TYPE_ODCE8_2B:
             return ggml_cuda_dequantize_odce8_2b_f32;
+        case GGML_TYPE_ODCE8_E8P12:
+            return ggml_cuda_dequantize_odce8_e8p12_f32;
+        case GGML_TYPE_ODCE8_QTIP25:
+            return ggml_cuda_dequantize_odce8_qtip25_f32;
+        case GGML_TYPE_ODCE8_QTIP30:
+            return ggml_cuda_dequantize_odce8_qtip30_f32;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_F16:

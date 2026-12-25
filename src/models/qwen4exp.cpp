@@ -760,7 +760,8 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
     ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input);
-    if (model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_3B || model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_2B) {
+    if (model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_3B || model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_2B ||
+        model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_E8P12 || model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_QTIP25 || model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_QTIP30) {
         const int64_t head_v_dim  = hparams.ssm_d_state;
         const int64_t num_k_heads = hparams.ssm_n_group;
         const int64_t num_v_heads = hparams.ssm_dt_rank;
@@ -1559,7 +1560,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);
 
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
-    if (model.layers[il].ssm_out && (model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_3B || model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_2B)) {
+    if (model.layers[il].ssm_out && (model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_3B || model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_2B ||
+        model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_E8P12 || model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_QTIP25 || model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_QTIP30)) {
         if (num_k_heads != num_v_heads) {
             const int64_t num_v_per_k = num_v_heads / num_k_heads;
             const int64_t n_tok = final_output->ne[1];
@@ -1590,7 +1592,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     ggml_tensor * moe_out = nullptr;
     ggml_tensor * shared_cur_rot = nullptr;
-    if (model.layers[il].ffn_gate_exps && model.layers[il].ffn_gate_exps->type == GGML_TYPE_ODCE8_3B &&
+    auto is_odce8_wt = [](ggml_type t) {
+        return t == GGML_TYPE_ODCE8_3B || t == GGML_TYPE_ODCE8_2B ||
+               t == GGML_TYPE_ODCE8_E8P12 || t == GGML_TYPE_ODCE8_QTIP25 || t == GGML_TYPE_ODCE8_QTIP30;
+    };
+    if (model.layers[il].ffn_gate_exps && is_odce8_wt(model.layers[il].ffn_gate_exps->type) &&
             model.odce8_rht_signs.count(cur->ne[0]) && model.odce8_rht_signs.count(model.layers[il].ffn_gate_exps->ne[1]) &&
             loras->empty()) {
         ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
@@ -1613,9 +1619,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     if (model.layers[il].ffn_up_shexp != nullptr) {
         ggml_tensor * ffn_shexp = nullptr;
         if (shared_cur_rot && loras->empty() &&
-            model.layers[il].ffn_gate_shexp->type == GGML_TYPE_ODCE8_3B &&
-            model.layers[il].ffn_up_shexp->type == GGML_TYPE_ODCE8_3B &&
-            model.layers[il].ffn_down_shexp->type == GGML_TYPE_ODCE8_3B) {
+            is_odce8_wt(model.layers[il].ffn_gate_shexp->type) &&
+            is_odce8_wt(model.layers[il].ffn_up_shexp->type) &&
+            is_odce8_wt(model.layers[il].ffn_down_shexp->type)) {
             // Reuse shared_cur_rot when no LoRA adapters are active (saves 80 RHT(2048) launches/token)
             const int64_t H = cur->ne[0];
             const int64_t I = model.layers[il].ffn_gate_shexp->ne[1];

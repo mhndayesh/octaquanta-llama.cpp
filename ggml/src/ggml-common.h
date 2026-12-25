@@ -342,6 +342,29 @@ typedef struct {
 } block_odce8_3b_128;
 static_assert(sizeof(block_odce8_3b_128) == 50, "wrong odce8_3b_128 block size/padding");
 
+// Tier 2 ODCE8 / Strata v1.1 exact 256-weight superblocks (shared byte layout with .strata codes 11/12/13)
+#define QK_ODCE8_SB 256
+typedef struct {
+    ggml_half d;
+    uint8_t sub[4];  // 4 x per-64 u8 sub-scales (eff = d * sub[g] / 255)
+    uint8_t qs[64];  // 32 x u16 QuIP# E8P12 codes
+} block_odce8_e8p12;
+static_assert(sizeof(block_odce8_e8p12) == 70, "wrong odce8_e8p12 block size/padding");
+
+typedef struct {
+    ggml_half d;
+    uint8_t sub[4];  // 4 x per-64 u8 sub-scales (eff = d * sub[g] / 255)
+    uint8_t qs[80];  // 128 x 5-bit QTIP TCQ edges (2.5 bpw)
+} block_odce8_qtip25;
+static_assert(sizeof(block_odce8_qtip25) == 86, "wrong odce8_qtip25 block size/padding");
+
+typedef struct {
+    ggml_half d;
+    uint8_t sub[4];  // 4 x per-64 u8 sub-scales (eff = d * sub[g] / 255)
+    uint8_t qs[96];  // 128 x 6-bit QTIP TCQ edges (3.0 bpw)
+} block_odce8_qtip30;
+static_assert(sizeof(block_odce8_qtip30) == 102, "wrong odce8_qtip30 block size/padding");
+
 //
 // Super-block quantization structures
 //

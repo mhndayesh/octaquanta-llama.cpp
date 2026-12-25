@@ -695,6 +695,9 @@ void ggml_compute_forward_add(
         case GGML_TYPE_ODCE8_3B:
         case GGML_TYPE_ODCE8_2B:
         case GGML_TYPE_ODCE8_3B_128:
+        case GGML_TYPE_ODCE8_E8P12:
+        case GGML_TYPE_ODCE8_QTIP25:
+        case GGML_TYPE_ODCE8_QTIP30:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -1157,6 +1160,9 @@ void ggml_compute_forward_add1(
         case GGML_TYPE_ODCE8_3B:
         case GGML_TYPE_ODCE8_2B:
         case GGML_TYPE_ODCE8_3B_128:
+        case GGML_TYPE_ODCE8_E8P12:
+        case GGML_TYPE_ODCE8_QTIP25:
+        case GGML_TYPE_ODCE8_QTIP30:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -1293,6 +1299,9 @@ void ggml_compute_forward_acc(
         case GGML_TYPE_ODCE8_3B:
         case GGML_TYPE_ODCE8_2B:
         case GGML_TYPE_ODCE8_3B_128:
+        case GGML_TYPE_ODCE8_E8P12:
+        case GGML_TYPE_ODCE8_QTIP25:
+        case GGML_TYPE_ODCE8_QTIP30:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5060,6 +5069,9 @@ void ggml_compute_forward_out_prod(
         case GGML_TYPE_ODCE8_3B:
         case GGML_TYPE_ODCE8_2B:
         case GGML_TYPE_ODCE8_3B_128:
+        case GGML_TYPE_ODCE8_E8P12:
+        case GGML_TYPE_ODCE8_QTIP25:
+        case GGML_TYPE_ODCE8_QTIP30:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5395,6 +5407,9 @@ void ggml_compute_forward_set(
         case GGML_TYPE_ODCE8_3B:
         case GGML_TYPE_ODCE8_2B:
         case GGML_TYPE_ODCE8_3B_128:
+        case GGML_TYPE_ODCE8_E8P12:
+        case GGML_TYPE_ODCE8_QTIP25:
+        case GGML_TYPE_ODCE8_QTIP30:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5625,6 +5640,9 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_ODCE8_3B:
         case GGML_TYPE_ODCE8_2B:
         case GGML_TYPE_ODCE8_3B_128:
+        case GGML_TYPE_ODCE8_E8P12:
+        case GGML_TYPE_ODCE8_QTIP25:
+        case GGML_TYPE_ODCE8_QTIP30:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -6365,6 +6383,9 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_ODCE8_3B:
         case GGML_TYPE_ODCE8_2B:
         case GGML_TYPE_ODCE8_3B_128:
+        case GGML_TYPE_ODCE8_E8P12:
+        case GGML_TYPE_ODCE8_QTIP25:
+        case GGML_TYPE_ODCE8_QTIP30:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -12055,6 +12076,28 @@ void ggml_compute_forward_odce8_rht_swiglu_rht(const ggml_compute_params * param
     }
 }
 
+static void odce8_dequant_row_any_cpu(ggml_type type, const void * row_ptr, float * out, int64_t n) {
+    switch (type) {
+        case GGML_TYPE_ODCE8_3B:
+            dequantize_row_odce8_3b((const block_odce8_3b *) row_ptr, out, n);
+            break;
+        case GGML_TYPE_ODCE8_2B:
+            dequantize_row_odce8_2b((const block_odce8_2b *) row_ptr, out, n);
+            break;
+        case GGML_TYPE_ODCE8_E8P12:
+            dequantize_row_odce8_e8p12((const block_odce8_e8p12 *) row_ptr, out, n);
+            break;
+        case GGML_TYPE_ODCE8_QTIP25:
+            dequantize_row_odce8_qtip25((const block_odce8_qtip25 *) row_ptr, out, n);
+            break;
+        case GGML_TYPE_ODCE8_QTIP30:
+            dequantize_row_odce8_qtip30((const block_odce8_qtip30 *) row_ptr, out, n);
+            break;
+        default:
+            GGML_ABORT("unsupported ODCE8 tensor type in CPU MoE");
+    }
+}
+
 void ggml_compute_forward_odce8_moe_gate_up(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * g3 = dst->src[0];
     const ggml_tensor * u3 = dst->src[1];
@@ -12069,8 +12112,8 @@ void ggml_compute_forward_odce8_moe_gate_up(const ggml_compute_params * params, 
     const int64_t K = packed ? (ids->ne[0] / 2) : ids->ne[0];
     const int64_t T = ids->ne[1];
     const int64_t KT = K * T;
-    const size_t row_bytes_3b = ggml_row_size(GGML_TYPE_ODCE8_3B, H);
-    const size_t row_bytes_2b = ggml_row_size(GGML_TYPE_ODCE8_2B, H);
+    const size_t row_bytes_3b = ggml_row_size(g3->type, H);
+    const size_t row_bytes_2b = g2 ? ggml_row_size(g2->type, H) : 0;
     const uint8_t * g3p = (const uint8_t *) g3->data;
     const uint8_t * u3p = (const uint8_t *) u3->data;
     const uint8_t * g2p = g2 ? (const uint8_t *) g2->data : nullptr;
@@ -12094,18 +12137,18 @@ void ggml_compute_forward_odce8_moe_gate_up(const ggml_compute_params * params, 
         const float * xt = xp + t * H;
         for (int64_t r = 0; r < I; ++r) {
             if (e < n_hot || !g2p) {
-                dequantize_row_odce8_3b((const block_odce8_3b *) (g3p + ((size_t) e * I + r) * row_bytes_3b), wr.data(), H);
+                odce8_dequant_row_any_cpu(g3->type, g3p + ((size_t) e * I + r) * row_bytes_3b, wr.data(), H);
                 float ag = 0.0f; for (int64_t c = 0; c < H; ++c) ag += wr[c] * xt[c];
                 go[idx * I + r] = ag;
-                dequantize_row_odce8_3b((const block_odce8_3b *) (u3p + ((size_t) e * I + r) * row_bytes_3b), wr.data(), H);
+                odce8_dequant_row_any_cpu(u3->type, u3p + ((size_t) e * I + r) * row_bytes_3b, wr.data(), H);
                 float au = 0.0f; for (int64_t c = 0; c < H; ++c) au += wr[c] * xt[c];
                 uo[idx * I + r] = au;
             } else {
                 int32_t ec = e - (int32_t) n_hot;
-                dequantize_row_odce8_2b((const block_odce8_2b *) (g2p + ((size_t) ec * I + r) * row_bytes_2b), wr.data(), H);
+                odce8_dequant_row_any_cpu(g2->type, g2p + ((size_t) ec * I + r) * row_bytes_2b, wr.data(), H);
                 float ag = 0.0f; for (int64_t c = 0; c < H; ++c) ag += wr[c] * xt[c];
                 go[idx * I + r] = ag;
-                dequantize_row_odce8_2b((const block_odce8_2b *) (u2p + ((size_t) ec * I + r) * row_bytes_2b), wr.data(), H);
+                odce8_dequant_row_any_cpu(u2->type, u2p + ((size_t) ec * I + r) * row_bytes_2b, wr.data(), H);
                 float au = 0.0f; for (int64_t c = 0; c < H; ++c) au += wr[c] * xt[c];
                 uo[idx * I + r] = au;
             }
@@ -12125,8 +12168,8 @@ void ggml_compute_forward_odce8_moe_down_accum(const ggml_compute_params * param
     const bool packed = (ids->type == GGML_TYPE_F32);
     const int64_t K = packed ? (ids->ne[0] / 2) : ids->ne[0];
     const int64_t T = ids->ne[1];
-    const size_t row_bytes_3b = ggml_row_size(GGML_TYPE_ODCE8_3B, I);
-    const size_t row_bytes_2b = ggml_row_size(GGML_TYPE_ODCE8_2B, I);
+    const size_t row_bytes_3b = ggml_row_size(d3->type, I);
+    const size_t row_bytes_2b = d2 ? ggml_row_size(d2->type, I) : 0;
     const uint8_t * d3p = (const uint8_t *) d3->data;
     const uint8_t * d2p = d2 ? (const uint8_t *) d2->data : nullptr;
     const float * ap = (const float *) act_rot->data;
@@ -12144,10 +12187,10 @@ void ggml_compute_forward_odce8_moe_down_accum(const ggml_compute_params * param
             float wk = packed ? wp[t * (2 * K) + k] : wp[t * K + k];
             const float * ak = ap + (t * K + k) * I;
             if (e < n_hot || !d2p) {
-                dequantize_row_odce8_3b((const block_odce8_3b *) (d3p + ((size_t) e * H + r) * row_bytes_3b), wr.data(), I);
+                odce8_dequant_row_any_cpu(d3->type, d3p + ((size_t) e * H + r) * row_bytes_3b, wr.data(), I);
             } else {
                 int32_t ec = e - (int32_t) n_hot;
-                dequantize_row_odce8_2b((const block_odce8_2b *) (d2p + ((size_t) ec * H + r) * row_bytes_2b), wr.data(), I);
+                odce8_dequant_row_any_cpu(d2->type, d2p + ((size_t) ec * H + r) * row_bytes_2b, wr.data(), I);
             }
             float dot = 0.0f;
             for (int64_t c = 0; c < I; ++c) dot += wr[c] * ak[c];

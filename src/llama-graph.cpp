@@ -1916,11 +1916,16 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
+static inline bool is_odce8_weight_type(ggml_type t) {
+    return t == GGML_TYPE_ODCE8_3B || t == GGML_TYPE_ODCE8_2B ||
+           t == GGML_TYPE_ODCE8_E8P12 || t == GGML_TYPE_ODCE8_QTIP25 || t == GGML_TYPE_ODCE8_QTIP30;
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
     ggml_tensor * res = nullptr;
-    if (w->type == GGML_TYPE_ODCE8_3B || w->type == GGML_TYPE_ODCE8_2B) {
+    if (is_odce8_weight_type(w->type)) {
         auto it_in  = model.odce8_rht_signs.find(w->ne[0]);
         auto it_out = model.odce8_rht_signs.find(w->ne[1]);
         GGML_ASSERT(it_in != model.odce8_rht_signs.end() && it_out != model.odce8_rht_signs.end());
@@ -2491,9 +2496,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     const bool odce8_moe_eligible =
         gate_exps && up_exps && down_exps &&
-        gate_exps->type == GGML_TYPE_ODCE8_3B &&
-        up_exps->type   == GGML_TYPE_ODCE8_3B &&
-        down_exps->type == GGML_TYPE_ODCE8_3B &&
+        is_odce8_weight_type(gate_exps->type) &&
+        is_odce8_weight_type(up_exps->type) &&
+        is_odce8_weight_type(down_exps->type) &&
         type_op == LLM_FFN_SILU &&
         !weight_before_ffn && !gate_exps_b && !up_exps_b && !down_exps_b && !post_exp_norm &&
         (il < 0 || hparams.swiglu_clamp_exp[il] <= 1e-6f);
