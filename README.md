@@ -16,6 +16,7 @@ Works generically for **any Dense or MoE model** in `llama.cpp`:
 - Automatically loads mixed hot-3-bit / cold-2-bit MoE experts (`.weight_2b`) and dispatches fused `ODCE8` MoE kernels in the shared `build_moe_ffn()` path (with full LoRA adapter compatibility)
 
 ### Companion Repositories
+- **Pre-Quantized Models (Hugging Face Collection):** [`mhndayesh/octaquanta`](https://huggingface.co/collections/mhndayesh/octaquanta) *(one repository per base model containing all OctaQuanta variants)*
 - **Quantization, GGUF Export & Tooling:** [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta) *(keeps this C/C++/HIP/CUDA fork lean and easy to rebase onto upstream `ggml-org/llama.cpp`)*
 - **Underlying Research & ODC Architecture Paper:** [`mhndayesh/AtomODM-on-demand-construct`](https://github.com/mhndayesh/AtomODM-on-demand-construct)
 
