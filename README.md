@@ -11,9 +11,10 @@ An **architecture-general** `llama.cpp` inference fork adding native **OctaQuant
 
 All published model repositories live in the **[`mhndayesh/octaquanta`](https://huggingface.co/collections/mhndayesh/octaquanta)** Hugging Face collection *(one repo per base model containing all its OctaQuanta variants)*:
 
-| Base Model | Type | OctaQuanta Variants | Hugging Face Repo |
-| --- | --- | --- | --- |
-| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | 5 variants (`OQ2_3_Compact` 22 GiB → `OQ3_HQ` 34 GiB, 1× 16 GB GPU) | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) |
+| Base Model | Type | Format | OctaQuanta Variants | Hugging Face Repo |
+| --- | --- | --- | --- | --- |
+| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | GGUF (`llama.cpp`) | 5 variants (`OQ2_3_Compact` 22 GiB → `OQ3_HQ` 34 GiB, 1× 16 GB GPU) | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) |
+| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | Strata (`.strata v1.1`) | 5 variants + shared PLE & MTP *(pairs with [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata))* | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) |
 
 ### What It Does & How It Works
 Instead of rounding each weight independently like standard scalar quantization, OctaQuanta quantizes weights in **8-dimensional lattice groups**:
@@ -30,6 +31,7 @@ Works generically for **any Dense or MoE model** in `llama.cpp`:
 
 ### Companion Repositories
 - **Pre-Quantized Models (Hugging Face Collection):** [`mhndayesh/octaquanta`](https://huggingface.co/collections/mhndayesh/octaquanta) *(one repository per base model containing all OctaQuanta variants)*
+- **Strata Inference Fork (`.strata v1.1`, CUDA/ROCm/SYCL/Metal/CPU):** [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata) (`odce8-q4lite` branch)
 - **Quantization, GGUF Export & Tooling:** [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta) *(keeps this C/C++/HIP/CUDA fork lean and easy to rebase onto upstream `ggml-org/llama.cpp`)*
 - **Underlying Research & ODC Architecture Paper:** [`mhndayesh/AtomODM-on-demand-construct`](https://github.com/mhndayesh/AtomODM-on-demand-construct)
 
