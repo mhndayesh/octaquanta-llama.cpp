@@ -1,6 +1,19 @@
 # OctaQuanta (`ODCE8`) — `llama.cpp` Fork
 
+![Status: Experimental](https://img.shields.io/badge/status-experimental-orange)
+
+> [!WARNING]
+> **Experimental:** OctaQuanta (`ODCE8`) is under active development. GGUF tensor layouts, kernel flags, and benchmarks may evolve.
+
 An **architecture-general** `llama.cpp` inference fork adding native **OctaQuanta (`ODCE8`)** 2-bit and 3-bit **E8 Voronoi lattice vector quantization** for **Dense and Mixture-of-Experts (MoE) LLMs**.
+
+### Available OctaQuanta Models
+
+All published model repositories live in the **[`mhndayesh/octaquanta`](https://huggingface.co/collections/mhndayesh/octaquanta)** Hugging Face collection *(one repo per base model containing all its OctaQuanta variants)*:
+
+| Base Model | Type | OctaQuanta Variants | Hugging Face Repo |
+| --- | --- | --- | --- |
+| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | 5 variants (`OQ2_3_Compact` 22 GiB → `OQ3_HQ` 34 GiB, 1× 16 GB GPU) | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) |
 
 ### What It Does & How It Works
 Instead of rounding each weight independently like standard scalar quantization, OctaQuanta quantizes weights in **8-dimensional lattice groups**:
