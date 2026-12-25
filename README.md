@@ -1,3 +1,30 @@
+# OctaQuanta (`ODCE8`) — `llama.cpp` Fork
+
+This is the **OctaQuanta** fork of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp), adding native **ODCE8** 2-bit (`E8/4E8`) and 3-bit (`E8/8E8`) Voronoi lattice quantization with matrix-free Kronecker Randomized Hadamard Transform (`RHT`), optional low-rank FP16 `H-SVD` residuals, and native `Qwen4` Multi-Token Prediction (`MTP`) speculative decoding.
+
+- **Single 16 GB GPU:** runs all 5 `Qwen4-35B-A3B` OctaQuanta models (`OQ2_3_Compact` through `OQ3_HQ`) with **`16/16 (0 loops)`** parity vs 2-GPU Unsloth `UD-Q4_K_M`.
+- **Up to `99.93 t/s` decode** on 1× RX 9070 XT (`gfx1201`) with `OQ2_3_Compact` + `MTP(2)` and `ODCE8_HOT_CACHE_MB=auto` (`82–86 t/s` plain decode on `OQ3_HQ`).
+- **Multi-backend:** AMD ROCm/HIP (`gfx1201` INT8 WMMA + HIP Graphs), NVIDIA CUDA (portable `width=32` warp kernels), and universal CPU (`-ngl 0 --no-repack`).
+- **Lean inference fork:** only 19 files modified vs upstream `llama.cpp`. The Python quantization, GGUF export, and metadata tools live in the separate companion **`OctaQuanta`** repository.
+
+### OctaQuanta Quickstart
+
+```bash
+# Build (AMD ROCm example — see docs/OCTAQUANTA.md for Windows, CUDA, and CPU)
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON -DAMDGPU_TARGETS=gfx1201
+cmake --build build --config Release --target llama-server llama-cli llama-bench -j
+
+# Serve with built-in Web Chat UI (http://127.0.0.1:8080) + OpenAI API
+./build/bin/llama-server \
+  -m <path/to/Qwen4-35B-A3B-OQ2_3_Compact-22GB-00001-of-00002.gguf> \
+  -ngl 99 -c 4096 --spec-type draft-mtp --spec-draft-n-max 2 \
+  --host 127.0.0.1 --port 8080
+```
+
+Full documentation — build instructions (ROCm Linux/Windows, CUDA, CPU), runtime environment variables, benchmarks, and GGML/GGUF developer specification — is in **[docs/OCTAQUANTA.md](docs/OCTAQUANTA.md)**.
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
