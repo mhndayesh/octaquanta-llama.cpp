@@ -522,6 +522,17 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         }
     }
 
+    // 3-slice tiered Q4_G64 lm_head (S-004) & Q4_G64 MTP draft head (S-005)
+    if (src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src1->ne[1] <= 8 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 &&
+        src0->ne[1] >= 65536 && (src0->ne[0] % 256) == 0 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        if (ggml_cuda_op_odce8_tiered_lm_head(ctx, src0, src1, dst)) {
+            return false;
+        }
+    }
+
     // Batched F32 M==1 dot product (shared expert gate 2048x1, T > 8)
     if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         src0->ne[1] == 1 && src1->ne[1] > 8 && (src0->ne[0] & 3) == 0 &&

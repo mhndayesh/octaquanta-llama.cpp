@@ -728,7 +728,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    ggml_tensor * mtp_out_w = ggml_view_2d(ctx0, model.output, model.output->ne[0], model.output->ne[1], model.output->nb[1], 0);
+    ggml_set_name(mtp_out_w, "mtp_output.weight");
+    cur = build_lora_mm(mtp_out_w, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
