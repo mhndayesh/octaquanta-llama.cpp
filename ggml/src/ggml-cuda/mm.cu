@@ -518,6 +518,26 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         }
     }
 
+    // Batched F32 M==1 dot product (shared expert gate 2048x1, T > 8)
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src0->ne[1] == 1 && src1->ne[1] > 8 && (src0->ne[0] & 3) == 0 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        ggml_cuda_op_odce8_f32_gemv_m1_batched(ctx, src0, src1, dst);
+        return false;
+    }
+
+    // RDNA4 WMMA F16 x F32 -> F32 for H-SVD prefill (T > 8, thin M or K)
+    if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src1->ne[1] > 8 && (src0->ne[1] <= 256 || src0->ne[0] <= 256) &&
+        (src0->ne[0] % 16) == 0 && (src0->ne[1] % 16) == 0 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        if (ggml_cuda_op_odce8_f16_gemm_wmma(ctx, src0, src1, dst)) {
+            return false;
+        }
+    }
+
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
     }

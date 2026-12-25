@@ -974,8 +974,7 @@ static __device__ __forceinline__ odce8_halfx8_t odce8_load_f32_to_half8(const f
 
 #endif // AMD_WMMA_128B_AVAILABLE
 
-// Kernel A: Dense ODCE8 WMMA Prefill (T > 8)
-// Block (128, 1, 1) = 4 warps, each warp computes 16 rows x 32 tokens (64 x 32/block)
+// Kernel A: Dense ODCE8 WMMA Prefill (T > 8), NT = 2 (32 tok/warp, 64 x 32/block, 97 VGPRs!)
 template <bool IS_2B>
 static __global__ void __launch_bounds__(128) k_odce8_mul_mat_wmma(
         const uint8_t  * __restrict__ w,
@@ -1285,6 +1284,125 @@ static inline bool odce8_use_rdna4_wmma(const ggml_backend_cuda_context & ctx) {
     GGML_UNUSED(ctx);
     return false;
 #endif
+}
+
+// Kernel D: Batched F32 M==1 Dot Product (targets shared expert gate 2048x1, T > 8)
+static __global__ void __launch_bounds__(128) k_f32_gemv_m1_batched(
+        const float * __restrict__ w,
+        const float * __restrict__ x,
+        float       * __restrict__ dst,
+        int K, int T) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int tok     = blockIdx.x * 4 + warp_id;
+    if (tok >= T) return;
+
+    const float4 * w4 = (const float4 *) w;
+    const float4 * x4 = (const float4 *) (x + (size_t) tok * K);
+    const int K4 = K >> 2;
+    float acc = 0.0f;
+    for (int i = lane; i < K4; i += 32) {
+        const float4 wv = w4[i];
+        const float4 xv = x4[i];
+        acc += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+    }
+    acc = odce8_warp_sum(acc);
+    if (lane == 0) dst[tok] = acc;
+}
+
+void ggml_cuda_op_odce8_f32_gemv_m1_batched(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        ggml_tensor * dst) {
+    const int K = (int) src0->ne[0];
+    const int T = (int) src1->ne[1];
+    k_f32_gemv_m1_batched<<<(T + 3) / 4, 128, 0, ctx.stream()>>>(
+        (const float *) src0->data, (const float *) src1->data, (float *) dst->data, K, T);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Kernel E: RDNA4 WMMA F16 x F32 -> F32 for H-SVD Prefill (T > 8, NT = 4 -> 64x64/block)
+static __global__ void __launch_bounds__(128) k_f16_gemm_wmma(
+        const half  * __restrict__ w,
+        const float * __restrict__ x,
+        float       * __restrict__ dst,
+        int M, int K, int T) {
+#if defined(AMD_WMMA_128B_AVAILABLE)
+    const int warp_id  = threadIdx.x >> 5;
+    const int lane     = threadIdx.x & 31;
+    const int l16      = lane & 15;
+    const int half_id  = lane >> 4;
+    const int row_hi   = half_id * 8;
+    const int row_base = blockIdx.x * 64 + warp_id * 16;
+    const int my_row   = row_base + l16;
+    const int row_safe = (my_row < M) ? my_row : (M - 1);
+
+    const int tb = (int) blockIdx.y * 64;
+    int t_idx[4];
+    bool has_t[4];
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int ti = tb + it * 16 + l16;
+        t_idx[it] = (ti < T) ? ti : -1;
+        has_t[it] = (tb + it * 16 < T);
+    }
+
+    const half * wrow = w + (size_t) row_safe * K;
+    const int n_steps = K >> 4;
+
+    odce8_floatx8_t c[4];
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) c[it] = odce8_zero_float8();
+
+    for (int step = 0; step < n_steps; ++step) {
+        const int k_off = step * 16 + half_id * 8;
+        const uint4 raw = *(const uint4 *) (wrow + k_off);
+        const odce8_halfx8_t a_frag = *(const odce8_halfx8_t *) &raw;
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            if (has_t[it]) {
+                const odce8_halfx8_t bf = (t_idx[it] >= 0)
+                    ? odce8_load_f32_to_half8(x + (size_t) t_idx[it] * K + k_off)
+                    : odce8_zero_half8();
+                c[it] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, bf, c[it]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        if (t_idx[it] >= 0) {
+            float * outp = dst + (size_t) t_idx[it] * M + row_base + row_hi;
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                if (row_base + row_hi + l < M) outp[l] = c[it][l];
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, x, dst, M, K, T);
+    NO_DEVICE_CODE;
+#endif
+}
+
+bool ggml_cuda_op_odce8_f16_gemm_wmma(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        ggml_tensor * dst) {
+    if (!odce8_use_rdna4_wmma(ctx)) {
+        return false;
+    }
+    const int K = (int) src0->ne[0];
+    const int M = (int) src0->ne[1];
+    const int T = (int) src1->ne[1];
+    dim3 grid((M + 63) / 64, (T + 63) / 64, 1);
+    dim3 block(128, 1, 1);
+    k_f16_gemm_wmma<<<grid, block, 0, ctx.stream()>>>(
+        (const half *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 bool ggml_cuda_op_odce8_mul_mat_wmma(

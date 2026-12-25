@@ -39,6 +39,18 @@ void ggml_cuda_op_odce8_q8_0_gemv_thin_k(
         const ggml_tensor * src1,
         ggml_tensor * dst);
 
+void ggml_cuda_op_odce8_f32_gemv_m1_batched(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        ggml_tensor * dst);
+
+bool ggml_cuda_op_odce8_f16_gemm_wmma(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        ggml_tensor * dst);
+
 void ggml_cuda_op_odce8_rht(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_odce8_rht_swiglu_rht(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_odce8_moe_gate_up(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
