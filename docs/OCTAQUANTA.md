@@ -73,16 +73,24 @@ The first verified reference suite uses **`Qwen4-35B-A3B`** (40-layer hybrid MoE
 | **`OQ3_HQ`** | `33.87` | 3-bit experts + `Q8_0` dense projections (use `-ctk q8_0 -ctv q8_0` on 16 GB GPUs) |
 
 Measured on **1× 16 GB AMD Radeon RX 9070 XT (`gfx1201`)** vs **2× RX 9070 XT Unsloth `UD-Q4_K_M` (`-sm layer`)**.
-Same 16-prompt accuracy suite (8 Python live unit tests, 4 Math, 2 Logic, 2 SQL/JSON, greedy `temp=0`, `enable_thinking=False`).
+- **WikiText-2 Perplexity:** `llama-perplexity`, `-c 512 --chunks 60` (`30,720` tokens)
+- **GSM8K (`50q`):** greedy `temp=0.0`, `enable_thinking=False` (`MTP(2)` enabled for OctaQuanta)
+- **16-Prompt Smoke Suite:** 8 Python live unit tests, 4 Math, 2 Logic, 2 SQL/JSON (`temp=0.0`, `enable_thinking=False`)
 
-| Model | GPUs | Accuracy *(loops)* | `pp128` (`t/s`) | `pp512` (`t/s`) | `tg128` (`t/s`) | `MTP(2)` Dec (`t/s`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`OQ2_3_Compact`** (`ODCE8_HOT_CACHE_MB=auto`) | **1** | **`16/16`** (`0`) | `1039.93–1047.66` | `1722.45–1723.88` | `71.92–72.28` | **`99.93`** |
-| **`OQ3_HQ`** (`ODCE8_HOT_CACHE_MB=auto`, `-ctk/-ctv q8_0`) | **1** | **`16/16`** (`0`) | **`1241.29`** | `1606.29–1957.39` | **`82.30–85.63`** | **`81.16`** |
-| **`OQ3_Balanced`** | **1** | **`16/16`** (`0`) | `918.41` | `1569.47` | `65.09` | `74.38` |
-| **`OQ3_UltraSmall`** | **1** | **`16/16`** (`0`) | `797.58` | `1361.64` | `63.24` | `70.56` |
-| **`OQ3_Light`** | **1** | **`16/16`** (`0`) | `922.18` | `1570.21` | `66.38` | `63.08` |
-| Unsloth `UD-Q4_K_M` *(baseline)* | 2 | `16/16` (`0`) | `742.69` | `1260.75` | `62.29–74.19` | — |
+| Model | GPUs | WT2 PPL | `ΔPPL` vs Q4 | `GSM8K (50q)` | 16-Prompt *(loops)* | `pp128` (`t/s`) | `pp512` (`t/s`) | `tg128` (`t/s`) | `MTP(2)` Dec (`t/s`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`OQ2_3_Compact`** (`ODCE8_HOT_CACHE_MB=auto`) | **1** | `8.0946 ± 0.1797` | `+0.93` (`+13.0%`) | `45/50` (`90.0%`) | **`16/16`** (`0`) | `1039.93–1047.66` | `1722.45–1723.88` | `71.92–72.28` | **`99.93`** |
+| **`OQ3_HQ`** (`ODCE8_HOT_CACHE_MB=auto`, `-ctk/-ctv q8_0`) | **1** | **`7.5018 ± 0.1653`** | **`+0.34` (`+4.7%`)** | `46/50` (`92.0%`) | **`16/16`** (`0`) | **`1241.29`** | `1606.29–1957.39` | **`82.30–85.63`** | **`81.16`** |
+| **`OQ3_Balanced`** | **1** | `7.5597 ± 0.1668` | `+0.40` (`+5.5%`) | `47/50` (`94.0%`) | **`16/16`** (`0`) | `918.41` | `1569.47` | `65.09` | `74.38` |
+| **`OQ3_UltraSmall`** | **1** | `7.5750 ± 0.1673` | `+0.41` (`+5.8%`) | **`49/50` (`98.0%`)** | **`16/16`** (`0`) | `797.58` | `1361.64` | `63.24` | `70.56` |
+| **`OQ3_Light`** | **1** | `7.8506 ± 0.1746` | `+0.69` (`+9.6%`) | `48/50` (`96.0%`) | **`16/16`** (`0`) | `922.18` | `1570.21` | `66.38` | `63.08` |
+| Unsloth `UD-Q4_K_M` *(baseline)* | 2 | `7.1628 ± 0.1558` | `0.00` (`0.0%`) | `47/50` (`94.0%`) | `16/16` (`0`) | `742.69` | `1260.75` | `62.29–74.19` | — |
+
+### Notes & Recommendations
+
+- **INT8 dictionary advantage:** Keeping the embedding / `lm_head` dictionary in `INT8` (`OQ3_UltraSmall` `7.5750` PPL, `OQ3_Balanced` `7.5597` PPL) saves **`~0.28–0.30` PPL** over the `INT4` dictionary in `OQ3_Light` (`7.8506` PPL).
+- **Variant selection:** **`OQ3_HQ`** for best quality (`+4.7%` PPL vs `UD-Q4_K_M`, `92.9 t/s` GSM8K); **`OQ3_UltraSmall`** for best disk-size-to-quality ratio (`21.87 GiB`, `49/50` = `98.0%` GSM8K); **`OQ3_Balanced`** for balanced 3-bit quality/speed; **`OQ2_3_Compact`** for lowest active VRAM (`12.45 GB`) and highest single-GPU headroom (`99.93 t/s` MTP(2) peak).
+- **Thinking mode (`<think>`):** Quick smoke-verified on `OQ2_3_Compact` (`llama-server`, `enable_thinking=True`, `temp=0.0`, `max_tokens=1024`) — cleanly generated reasoning (`562` completion tokens, `finish_reason=stop`, `80.5 t/s`, `324/474` MTP(2) draft acceptance) and answered `$0.05` on the bat-and-ball test. Quantization calibration and primary benchmarks were run in non-thinking mode; long multi-thousand-token `<think>` chains are still lightly tested.
 
 > Stock `llama.cpp` builds and unmodified GUIs (such as stock LM Studio) do not recognize `GGML_TYPE_ODCE8_*` tensor types yet. Use `llama-server`, `llama-cli`, or `llama-bench` built from this fork.
 
