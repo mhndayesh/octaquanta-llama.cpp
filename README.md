@@ -1,27 +1,36 @@
 # OctaQuanta (`ODCE8`) — `llama.cpp` Fork
 
-This is the **OctaQuanta** fork of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp), adding native **ODCE8** 2-bit (`E8/4E8`) and 3-bit (`E8/8E8`) Voronoi lattice quantization with matrix-free Kronecker Randomized Hadamard Transform (`RHT`), optional low-rank FP16 `H-SVD` residuals, and native `Qwen4` Multi-Token Prediction (`MTP`) speculative decoding.
+An **architecture-general** `llama.cpp` inference fork adding native **OctaQuanta (`ODCE8`)** 2-bit and 3-bit **E8 Voronoi lattice vector quantization** for **Dense and Mixture-of-Experts (MoE) LLMs**.
 
-- **Single 16 GB GPU:** runs all 5 `Qwen4-35B-A3B` OctaQuanta models (`OQ2_3_Compact` through `OQ3_HQ`) with **`16/16 (0 loops)`** parity vs 2-GPU Unsloth `UD-Q4_K_M`.
-- **Up to `99.93 t/s` decode** on 1× RX 9070 XT (`gfx1201`) with `OQ2_3_Compact` + `MTP(2)` and `ODCE8_HOT_CACHE_MB=auto` (`82–86 t/s` plain decode on `OQ3_HQ`).
-- **Multi-backend:** AMD ROCm/HIP (`gfx1201` INT8 WMMA + HIP Graphs), NVIDIA CUDA (portable `width=32` warp kernels), and universal CPU (`-ngl 0 --no-repack`).
-- **Lean inference fork:** only 19 files modified vs upstream `llama.cpp`. The Python quantization, GGUF export, and metadata tools live in the separate companion **`OctaQuanta`** repository.
+### What It Does & How It Works
+Instead of rounding each weight independently like standard scalar quantization, OctaQuanta quantizes weights in **8-dimensional lattice groups**:
+1. **Kronecker Randomized Hadamard Transform (`RHT`)** — a fast, matrix-free `O(d log d)` orthogonal rotation spreads outlier weights evenly across coordinates (supports any `m × 2^k` dim with `m ∈ {1, 3}`).
+2. **8D E8 Voronoi Lattice Packing (`ODCE8_3B` / `ODCE8_2B`)** — packs 8 rotated weights jointly onto nested `E8/8E8` (**3.03125 bpw**) or `E8/4E8` (**2.03125 bpw**) Voronoi lattice points with GPTQ error feedback.
+3. **Optional Low-Rank FP16 `H-SVD` Residual** — adds back the top singular directions (`y = RHT_inv(W_e8 @ RHT(x)) + A @ B @ x`) in a fused epilogue for sensitive dense projections.
+4. **Native Fused Execution (No Full-Weight Materialization)** — decodes directly in registers/WMMA with AMD ROCm/HIP (`gfx1201` INT8 WMMA + HIP Graphs), NVIDIA CUDA (portable `width=32` warp kernels), optional bit-exact `int8` hot-weight VRAM cache, and universal CPU fallback (`-ngl 0 --no-repack`).
 
-### OctaQuanta Quickstart
+### General Architecture Support
+Works generically for **any Dense or MoE model** in `llama.cpp`:
+- Automatically loads any `odce8.rht_signs.<dim>` metadata key and refcounted `odce8.engram_rht_signs`
+- Automatically attaches `.odc_a` / `.odc_b` H-SVD residuals to any `ODCE8_3B` / `ODCE8_2B` projection
+- Automatically loads mixed hot-3-bit / cold-2-bit MoE experts (`.weight_2b`) and dispatches fused `ODCE8` MoE kernels in the shared `build_moe_ffn()` path (with full LoRA adapter compatibility)
+
+### Companion Repositories
+- **Quantization, GGUF Export & Tooling:** [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta) *(keeps this C/C++/HIP/CUDA fork lean and easy to rebase onto upstream `ggml-org/llama.cpp`)*
+- **Underlying Research & ODC Architecture Paper:** [`mhndayesh/AtomODM-on-demand-construct`](https://github.com/mhndayesh/AtomODM-on-demand-construct)
+
+### Quickstart
 
 ```bash
 # Build (AMD ROCm example — see docs/OCTAQUANTA.md for Windows, CUDA, and CPU)
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON -DAMDGPU_TARGETS=gfx1201
 cmake --build build --config Release --target llama-server llama-cli llama-bench -j
 
-# Serve with built-in Web Chat UI (http://127.0.0.1:8080) + OpenAI API
-./build/bin/llama-server \
-  -m <path/to/Qwen4-35B-A3B-OQ2_3_Compact-22GB-00001-of-00002.gguf> \
-  -ngl 99 -c 4096 --spec-type draft-mtp --spec-draft-n-max 2 \
-  --host 127.0.0.1 --port 8080
+# Serve any OctaQuanta GGUF (built-in Web Chat UI at http://127.0.0.1:8080 + OpenAI API)
+./build/bin/llama-server -m <path/to/model.gguf> -ngl 99 -c 4096 --host 127.0.0.1 --port 8080
 ```
 
-Full documentation — build instructions (ROCm Linux/Windows, CUDA, CPU), runtime environment variables, benchmarks, and GGML/GGUF developer specification — is in **[docs/OCTAQUANTA.md](docs/OCTAQUANTA.md)**.
+First reference benchmarks (`Qwen4-35B-A3B` on a **single 16 GB RX 9070 XT**: `16/16` parity vs 2-GPU `UD-Q4_K_M`, up to **`99.93 t/s`** with native MTP(2)), full build instructions, runtime flags, and the GGML/GGUF developer specification are in **[docs/OCTAQUANTA.md](docs/OCTAQUANTA.md)**.
 
 ---
 

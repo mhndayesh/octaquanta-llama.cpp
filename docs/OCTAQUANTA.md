@@ -1,43 +1,75 @@
 # OctaQuanta (`ODCE8`) — Developer & User Guide
 
-**OctaQuanta** is a `llama.cpp` inference fork implementing **ODCE8** — 2-bit (`E8/4E8`) and 3-bit (`E8/8E8`) E8 Voronoi lattice quantization combined with a matrix-free Kronecker Randomized Hadamard Transform (`RHT`), optional low-rank FP16 `H-SVD` residuals, and native `Qwen4` Multi-Token Prediction (`MTP`) speculative decoding.
+**OctaQuanta** is an **architecture-general** `llama.cpp` inference fork implementing **ODCE8** — 2-bit (`E8/4E8`) and 3-bit (`E8/8E8`) **E8 Voronoi lattice vector quantization** with a matrix-free Kronecker Randomized Hadamard Transform (`RHT`) and optional low-rank FP16 `H-SVD` residuals.
 
-It enables 35B-class MoE models like **`Qwen4-35B-A3B`** to fit and run on a **single 16 GB GPU** while matching 2-GPU 4-bit GGUF accuracy (`16/16`, `0` loops).
+It works generically across **Dense and Mixture-of-Experts (MoE)** LLM architectures supported by `llama.cpp`, enabling large models to fit in significantly less VRAM with high accuracy and native fused GPU/CPU execution.
 
-> **Note:** This repository is strictly the lean **C/C++/HIP/CUDA inference fork** (19 files touched vs upstream `ggml-org/llama.cpp`). The Python quantization, GGUF export, and metadata tools live in the separate companion **`OctaQuanta`** repository so this fork stays clean and easy to rebase onto upstream `llama.cpp`.
+### Ecosystem Links
+- **Inference Runtime (this repo):** [`mhndayesh/octaquanta-llama.cpp`](https://github.com/mhndayesh/octaquanta-llama.cpp)
+- **Quantization & GGUF Export Toolkit:** [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta) *(companion Python package — kept separate so this C/C++/HIP/CUDA fork stays lean and easy to rebase onto upstream `ggml-org/llama.cpp`)*
+- **Underlying Research & ODC Paper:** [`mhndayesh/AtomODM-on-demand-construct`](https://github.com/mhndayesh/AtomODM-on-demand-construct)
 
 ---
 
 ## Table of Contents
 
-1. [Model Variants (`Qwen4-35B-A3B`)](#model-variants-qwen4-35b-a3b)
-2. [Verified Benchmarks](#verified-benchmarks)
-3. [Building from Source](#building-from-source)
-4. [Running Models](#running-models)
-5. [Runtime Environment Variables](#runtime-environment-variables)
-6. [Developer Specification (GGML / GGUF Format)](#developer-specification-ggml--gguf-format)
-7. [Codebase Map](#codebase-map)
-8. [Syncing with Upstream `llama.cpp`](#syncing-with-upstream-llamacpp)
+1. [How OctaQuanta (`ODCE8`) Quantization Works](#how-octaquanta-odce8-quantization-works)
+2. [Architecture-General Integration](#architecture-general-integration)
+3. [Reference Model Variants & Verified Benchmarks](#reference-model-variants--verified-benchmarks)
+4. [Building from Source](#building-from-source)
+5. [Running Models](#running-models)
+6. [Runtime Environment Variables](#runtime-environment-variables)
+7. [Developer Specification (GGML / GGUF Format)](#developer-specification-ggml--gguf-format)
+8. [Codebase Map](#codebase-map)
+9. [Syncing with Upstream `llama.cpp`](#syncing-with-upstream-llamacpp)
 
 ---
 
-## Model Variants (`Qwen4-35B-A3B`)
+## How OctaQuanta (`ODCE8`) Quantization Works
 
-All variants are split into 2 GGUF shards. On `Qwen4-35B-A3B`, the large Engram/PLE lookup table lives in host RAM/SSD while the active model weights fit on a single 16 GB GPU.
+Standard scalar quantization rounds each weight individually. OctaQuanta jointly quantizes **8-dimensional weight vectors** on the **E8 lattice**, which has the densest sphere packing in 8 dimensions:
 
-| Variant | Total Size (GiB) | Description | Recommended Use |
-| --- | ---: | --- | --- |
-| **`OQ2_3_Compact`** | `22.32` | Mixed 2-bit/3-bit experts (`ODCE8_2B` + `ODCE8_3B`, `~12.6 GiB` active GPU footprint) | Fastest on 1× 16 GB GPU; leaves VRAM headroom for hot-weight cache & MTP |
-| **`OQ3_UltraSmall`** | `21.87` | 3-bit experts + `ODCE8_3B_128` compressed CPU Engram/PLE table | Smallest total disk footprint |
-| **`OQ3_Light`** | `24.68` | 3-bit experts + compact INT4-class dense/dict weights | Low-memory 3-bit option |
-| **`OQ3_Balanced`** | `25.15` | 3-bit experts + balanced dense weights | Strong quality/speed balance on 1× 16 GB GPU |
-| **`OQ3_HQ`** | `33.87` | 3-bit experts + `Q8_0` dense projections | Highest quality; use `-ctk q8_0 -ctv q8_0` on 16 GB GPUs |
-
-> Stock `llama.cpp` builds and unmodified GUIs (such as stock LM Studio) do not recognize `GGML_TYPE_ODCE8_*` tensor types yet. Use `llama-server`, `llama-cli`, or `llama-bench` built from this fork.
+1. **Kronecker Randomized Hadamard Transform (`RHT`)**
+   - Applies an orthogonal sign flip + fast Hadamard transform (`O(d log d)`, zero extra weight matrix) to spread outlier coordinates evenly across each weight block.
+   - Supported dimensions: any positive integer `d = m × 2^k` where `m ∈ {1, 3}` (enforced consistently across forward and inverse transforms in both CPU and GPU backends).
+2. **8D E8 Voronoi Lattice Vector Quantization**
+   - **`ODCE8_3B` (`E8/8E8`, 3.03125 bpw):** packs 8 rotated weights into a 24-bit Voronoi code (`64` codes + 1 FP16 scale = `194 B` per `512`-weight block).
+   - **`ODCE8_2B` (`E8/4E8`, 2.03125 bpw):** packs 8 rotated weights into a 16-bit Voronoi code (`64` codes + 1 FP16 scale = `130 B` per `512`-weight block).
+   - **`ODCE8_3B_128` (`E8/8E8`, 3.125 bpw):** compact `128`-weight block (`50 B`) with fused 128-point inverse RHT on CPU decode (ideal for host-resident embedding / Engram tables).
+3. **Optional Low-Rank FP16 `H-SVD` Residual**
+   - Sensitive dense projections can store compact low-rank factors `A` (`[r, out]`, `F16`) and `B` (`[in, r]`, `F16`).
+   - Computed inside a fused epilogue: `y = RHT_inv(W_e8 @ RHT(x)) + A @ (B @ x)`.
+4. **Native Fused Execution (Zero Full-Weight Materialization)**
+   - Weights stay compressed in VRAM and decode directly in registers/WMMA.
+   - On AMD RDNA4 (`gfx1201`), supports INT8 WMMA (`254 TOPS`) prefill, HIP Graphs, and an optional bit-exact pre-decoded `int8` hot-weight VRAM cache (`ODCE8_HOT_CACHE_MB=auto`).
+   - On NVIDIA CUDA, uses portable `width=32` warp primitives with full `F16`/`BF16`/`F32` conversion support.
+   - On CPU, runs universal `ggml_vec_dot_odce8_*_f32` kernels (`-ngl 0 --no-repack`).
 
 ---
 
-## Verified Benchmarks
+## Architecture-General Integration
+
+No model-specific edits are required to run a new architecture with OctaQuanta weights:
+
+- **Dynamic RHT signs (`src/llama-model.cpp`):** `load_tensors_odce8()` scans GGUF metadata and loads *every* `odce8.rht_signs.<dim>` KV array present (any supported dimension `d`).
+- **Thread-safe Engram signs (`ggml/src/ggml-quants.c`):** `odce8.engram_rht_signs` is reference-counted across loaded models, rejecting conflicting sign vectors instead of corrupting an already-loaded model.
+- **Automatic `H-SVD` residuals (`src/llama-model.cpp`):** `create_tensor()` automatically attaches `<weight>.odc_a` / `<weight>.odc_b` whenever present on any `ODCE8_3B` or `ODCE8_2B` 2D projection.
+- **Automatic mixed `2B`/`3B` MoE experts (`src/llama-model.cpp`, `src/llama-graph.cpp`):** `create_tensor()` automatically detects `.weight_2b` alongside `ffn_{gate,up,down}_exps.weight`, and the shared `build_moe_ffn()` path dispatches fused `ODCE8` MoE kernels (using a 1-launch fused softmax router fast-path when eligible, or the architecture's standard gating/grouping/biases otherwise).
+- **Full LoRA compatibility (`src/llama-graph.cpp`):** `build_lora_mm()` applies active LoRA adapters on top of the base `ODCE8` (+ `H-SVD`) output using the unrotated input.
+
+---
+
+## Reference Model Variants & Verified Benchmarks
+
+The first verified reference suite uses **`Qwen4-35B-A3B`** (40-layer hybrid MoE) packaged in 5 OctaQuanta variants (2 GGUF shards each; large Engram/PLE lookup table lives in host RAM/SSD while active model weights fit on a single 16 GB GPU).
+
+| Variant | Total Size (GiB) | Layout |
+| --- | ---: | --- |
+| **`OQ2_3_Compact`** | `22.32` | Mixed 2-bit/3-bit experts (`~12.6 GiB` active GPU footprint) |
+| **`OQ3_UltraSmall`** | `21.87` | 3-bit experts + `ODCE8_3B_128` compressed CPU Engram/PLE table |
+| **`OQ3_Light`** | `24.68` | 3-bit experts + compact INT4-class dense/dict weights |
+| **`OQ3_Balanced`** | `25.15` | 3-bit experts + balanced dense weights |
+| **`OQ3_HQ`** | `33.87` | 3-bit experts + `Q8_0` dense projections (use `-ctk q8_0 -ctv q8_0` on 16 GB GPUs) |
 
 Measured on **1× 16 GB AMD Radeon RX 9070 XT (`gfx1201`)** vs **2× RX 9070 XT Unsloth `UD-Q4_K_M` (`-sm layer`)**.
 Same 16-prompt accuracy suite (8 Python live unit tests, 4 Math, 2 Logic, 2 SQL/JSON, greedy `temp=0`, `enable_thinking=False`).
@@ -51,13 +83,13 @@ Same 16-prompt accuracy suite (8 Python live unit tests, 4 Math, 2 Logic, 2 SQL/
 | **`OQ3_Light`** | **1** | **`16/16`** (`0`) | `922.18` | `1570.21` | `66.38` | `63.08` |
 | Unsloth `UD-Q4_K_M` *(baseline)* | 2 | `16/16` (`0`) | `742.69` | `1260.75` | `62.29–74.19` | — |
 
+> Stock `llama.cpp` builds and unmodified GUIs (such as stock LM Studio) do not recognize `GGML_TYPE_ODCE8_*` tensor types yet. Use `llama-server`, `llama-cli`, or `llama-bench` built from this fork.
+
 ---
 
 ## Building from Source
 
 ### AMD ROCm (Linux)
-
-Replace `gfx1201` with your GPU architecture if different (e.g., `gfx1100`, `gfx1201`, `gfx942`).
 
 ```bash
 cmake -B build \
@@ -70,9 +102,11 @@ cmake -B build \
 cmake --build build --config Release --target llama-server llama-cli llama-bench -j
 ```
 
+*(Replace `gfx1201` with your GPU architecture if different, e.g. `gfx1100`, `gfx942`.)*
+
 ### AMD ROCm (Windows — Clang + Ninja)
 
-Initialize a VS2022 x64 Developer Shell (`vcvars64.bat`), set `ROCM_ROOT` to your ROCm SDK directory (e.g., `<ROCM_ROOT>`), and add `<ROCM_CORE_BIN>` / `<ROCM_ROOT>/bin` / `<ROCM_ROOT>/lib/llvm/bin` to `PATH`.
+Initialize VS2022 Build Tools (`vcvars64.bat`), set `ROCM_ROOT` to your ROCm SDK directory (`<ROCM_ROOT>`), and ensure `<ROCM_CORE_BIN>` / `<ROCM_ROOT>/bin` / `<ROCM_ROOT>/lib/llvm/bin` are on `PATH`.
 
 ```bat
 cmake -S . -B build-hip-win -G Ninja ^
@@ -101,11 +135,9 @@ cmake -S . -B build-hip-win -G Ninja ^
 cmake --build build-hip-win --target llama-server llama-cli llama-bench -j 12
 ```
 
-> **Runtime tip (Windows):** In a fresh shell, ensure your ROCm runtime DLL directory (e.g., `<ROCM_ROOT>/bin` or `_rocm_sdk_core/bin`) is on `PATH` before launching `llama-server.exe`.
+> **Runtime tip (Windows):** Add your ROCm runtime DLL directory (e.g., `_rocm_sdk_core/bin`) to `PATH` when launching from a fresh shell.
 
 ### NVIDIA CUDA (Linux & Windows)
-
-`odce8.cu` uses portable `width=32` warp primitives for both CUDA and HIP backends.
 
 ```bash
 cmake -B build \
@@ -116,7 +148,7 @@ cmake -B build \
 cmake --build build --config Release --target llama-server llama-cli llama-bench -j
 ```
 
-*(On multi-GPU Windows WDDM setups, add `-DGGML_CUDA_NO_PEER_COPY=ON` to avoid peer-copy issues.)*
+*(On multi-GPU Windows WDDM setups, add `-DGGML_CUDA_NO_PEER_COPY=ON`.)*
 
 ### Universal CPU (x86 / ARM)
 
@@ -125,50 +157,30 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_EXAMPLES=ON -DLLAMA_BUIL
 cmake --build build --config Release --target llama-server llama-cli llama-bench -j
 ```
 
-Run with `-ngl 0 --no-repack` to use the universal `ggml_vec_dot_odce8_*_f32` CPU kernels.
+Run with `-ngl 0 --no-repack`.
 
 ---
 
 ## Running Models
 
-### `llama-server` (Built-in Web Chat UI + OpenAI API)
+### `llama-server` (Web Chat UI + OpenAI API)
 
 ```bash
 ./build/bin/llama-server \
-  -m <path/to/Qwen4-35B-A3B-OQ2_3_Compact-22GB-00001-of-00002.gguf> \
+  -m <path/to/model.gguf> \
   -ngl 99 -c 4096 \
-  --spec-type draft-mtp --spec-draft-n-max 2 \
   --host 127.0.0.1 --port 8080
 ```
 
-Then open `http://127.0.0.1:8080` in your browser.
-For **`OQ3_HQ`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0` to keep the KV cache comfortably within VRAM.
+For models that include native MTP layers (e.g., `Qwen4-35B-A3B`), add `--spec-type draft-mtp --spec-draft-n-max 2`.
+For **`OQ3_HQ`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0`.
 
-### `llama-cli`
-
-```bash
-./build/bin/llama-cli \
-  -m <path/to/Qwen4-35B-A3B-OQ2_3_Compact-22GB-00001-of-00002.gguf> \
-  -ngl 99 -c 4096 \
-  --spec-type draft-mtp --spec-draft-n-max 2 \
-  -p "Explain the E8 lattice in two sentences."
-```
-
-### `llama-bench`
+### `llama-cli` & `llama-bench`
 
 ```bash
-./build/bin/llama-bench \
-  -m <path/to/Qwen4-35B-A3B-OQ2_3_Compact-22GB-00001-of-00002.gguf> \
-  -ngl 99 -p 128,512 -n 128 -r 3
-```
-
-### Pure CPU Mode
-
-```bash
-./build/bin/llama-cli \
-  -m <path/to/model.gguf> \
-  -ngl 0 --no-repack -c 2048 -n 64 \
-  -p "Hello"
+./build/bin/llama-cli -m <path/to/model.gguf> -ngl 99 -c 4096 -p "Explain the E8 lattice in two sentences."
+./build/bin/llama-bench -m <path/to/model.gguf> -ngl 99 -p 128,512 -n 128 -r 3
+./build/bin/llama-cli -m <path/to/model.gguf> -ngl 0 --no-repack -c 2048 -n 64 -p "Hello"
 ```
 
 ---
@@ -177,13 +189,13 @@ For **`OQ3_HQ`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0` to keep the KV cache 
 
 | Variable | Default | Values / Description |
 | --- | --- | --- |
-| `ODCE8_HOT_CACHE_MB` | `auto` | `auto`, `0` (disabled), or integer MiB. Bit-exact pre-decoded `int8` hot-weight VRAM cache with a 2.4 GiB WDDM safety margin (graph-capture safe). |
+| `ODCE8_HOT_CACHE_MB` | `auto` | `auto`, `0` (disabled), or integer MiB. Bit-exact pre-decoded `int8` hot-weight VRAM cache (2.4 GiB WDDM safety margin, graph-capture safe, auto-invalidated on buffer free/tensor write). |
 | `ODCE8_HOT_CACHE_MODE` | `all` | `all` \| `dense` \| `moe` — controls which projections populate the `int8` hot-weight cache. |
-| `ODCE8_WMMA_I8` | `1` | Enables portable INT8 activation quantization + RDNA4 INT8 WMMA prefill (`0` falls back to FP16 WMMA). |
+| `ODCE8_WMMA_I8` | `1` | Enables portable INT8 activation quantization + RDNA4 INT8 WMMA prefill (`0` uses FP16 WMMA). |
 | `ODCE8_MOE_MIN_WEIGHT` | `0.00` | Lossless by default (`0.00`). Opt-in MoE router weight pruning threshold. |
-| `ODCE8_MOE_MIN_K` | `0` | Optional minimum number of active experts kept when `ODCE8_MOE_MIN_WEIGHT > 0`. |
+| `ODCE8_MOE_MIN_K` | `1` | Minimum active experts kept when `ODCE8_MOE_MIN_WEIGHT > 0`. |
 | `ODCE8_PROFILE` | unset | Set to `1` to print per-op GPU timing telemetry for ODCE8 kernels. |
-| `ODCE8_PROFILE_JSON` | unset | File path to write structured JSON profiling telemetry when `ODCE8_PROFILE=1`. |
+| `ODCE8_PROFILE_JSON` | unset | File path for structured JSON profiling telemetry when `ODCE8_PROFILE=1`. |
 | `ODCE8_GRAPH_STATS` | unset | Set to `1` to print CUDA/HIP graph capture and launch statistics. |
 
 ---
@@ -202,32 +214,32 @@ For **`OQ3_HQ`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0` to keep the KV cache 
 
 - `GGML_OP_ODCE8_RHT` — matrix-free Kronecker Randomized Hadamard Transform (`inv=0` forward, `inv=1` inverse)
 - `GGML_OP_ODCE8_RHT_SWIGLU_RHT` — fused inverse RHT → SwiGLU → forward RHT for MoE intermediate activations
-- `GGML_OP_ODCE8_MOE_GATE_UP` — fused MoE gate+up matmul supporting mixed `ODCE8_3B` (hot) and `ODCE8_2B` (cold) experts
-- `GGML_OP_ODCE8_MOE_DOWN_ACCUM` — fused MoE down projection + weighted accumulation supporting mixed `3B`/`2B` experts
+- `GGML_OP_ODCE8_MOE_GATE_UP` — fused MoE gate+up matmul supporting homogeneous `ODCE8_3B` or mixed `3B`/`2B` experts
+- `GGML_OP_ODCE8_MOE_DOWN_ACCUM` — fused MoE down projection + weighted accumulation supporting homogeneous or mixed `3B`/`2B` experts
 - `GGML_OP_ODCE8_MOE_ROUTER` — fused 1-warp softmax top-K router (with opt-in `ODCE8_MOE_MIN_WEIGHT` / `ODCE8_MOE_MIN_K`)
 - `GGML_OP_ODCE8_RHT_INV_ADD_HSVD` — fused inverse RHT + low-rank FP16 H-SVD residual add (`y = RHT_inv(y_rot) + A @ B @ x`)
 
 ### GGUF Metadata Keys & Auxiliary Tensors
 
 - **Metadata KV arrays (`int8[]`):**
-  - `odce8.rht_signs.{256,512,1024,2048,4096}` — RHT sign vectors loaded into tiny `GGML_TYPE_I8` device tensors in `llama_model::odce8_rht_signs`
-  - `odce8.engram_rht_signs` — 128-element sign vector for `ODCE8_3B_128` Engram/PLE CPU decode
+  - `odce8.rht_signs.<dim>` — RHT sign vectors for any supported dimension `d = m × 2^k`, `m ∈ {1, 3}` (loaded dynamically into `llama_model::odce8_rht_signs`)
+  - `odce8.engram_rht_signs` — optional 128-element sign vector for `ODCE8_3B_128` CPU decode (refcounted across models)
 - **Auxiliary tensor suffixes:**
   - `<weight>.odc_a` (`[r, out]`, `F16`) and `<weight>.odc_b` (`[in, r]`, `F16`) — optional low-rank H-SVD residual factors
-  - `ffn_{gate,up,down}_exps.weight_2b` (`[.., n_cold]`, `ODCE8_2B`) — cold-expert 2-bit split paired with `weight` (`[.., n_hot]`, `ODCE8_3B`)
+  - `ffn_{gate,up,down}_exps.weight_2b` (`[.., n_cold]`, `ODCE8_2B`) — optional cold-expert 2-bit split paired with `weight` (`[.., n_hot]`, `ODCE8_3B`)
 
 ---
 
 ## Codebase Map
 
-Total delta vs upstream `ggml-org/llama.cpp` (`9c6a37d`): **19 files (`+4,769 / -10` lines)**.
+Total delta vs upstream `ggml-org/llama.cpp` (`9c6a37d`): **~20 files** (core logic isolated in `odce8.cu`).
 
 | Area | Files | Purpose |
 | --- | --- | --- |
-| Core types & ops | `ggml/include/ggml.h`, `ggml/src/ggml-common.h`, `ggml/src/ggml.c`, `ggml/src/ggml-quants.{h,c}` | `ODCE8_*` type IDs, block structs, CPU reference quant/dequant, op constructors |
-| CPU backend | `ggml/src/ggml-cpu/ggml-cpu.c`, `ggml/src/ggml-cpu/ops.{h,cpp}`, `ggml/src/ggml-cpu/quants.{h,c}` | `ggml_vec_dot_odce8_*_f32` and CPU implementations of all 6 `GGML_OP_ODCE8_*` ops |
-| GPU backend (CUDA/HIP) | `ggml/src/ggml-cuda/odce8.{cuh,cu}`, `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/mm.cu`, `ggml/src/ggml-cuda/convert.cu` | E8/4E8 LUT, low-VGPR 3-bit dot, warp FWHT RHT, RDNA4 INT8/FP16 WMMA prefill, bit-exact `int8` hot-weight cache, profiling telemetry |
-| Model & graph | `src/llama-model.{h,cpp}`, `src/llama-graph.cpp`, `src/models/qwen4exp.cpp` | Metadata loading, `H-SVD` & mixed `2B`/`3B` expert tensor wiring, fused `qwen4exp` graph path |
+| Core types & ops | `ggml/include/ggml.h`, `ggml/src/ggml-common.h`, `ggml/src/ggml.c`, `ggml/src/ggml-quants.{h,c}` | `ODCE8_*` type IDs, block structs, refcounted Engram signs, CPU reference quant/dequant, op constructors with RHT-dim & contiguity checks |
+| CPU backend | `ggml/src/ggml-cpu/ggml-cpu.{c,cpp}`, `ggml/src/ggml-cpu/ops.{h,cpp}`, `ggml/src/ggml-cpu/quants.{h,c}` | `ggml_vec_dot_odce8_*_f32`, safe `GGML_OP_ADD` guard, atomic router config, CPU implementations of all 6 ops |
+| GPU backend (CUDA/HIP) | `ggml/src/ggml-cuda/odce8.{cuh,cu}`, `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/mm.cu`, `ggml/src/ggml-cuda/convert.cu` | E8/4E8 LUT, low-VGPR 3-bit dot, warp FWHT RHT, RDNA4 INT8/FP16 WMMA prefill, F16/BF16/F32 converters, lifetime-safe `int8` hot-weight cache |
+| General model & graph | `src/llama-model.{h,cpp}`, `src/llama-graph.cpp`, `src/models/qwen4exp.cpp` | Dynamic RHT sign & auto H-SVD / `weight_2b` loading, shared `build_moe_ffn` & LoRA-safe `build_lora_mm`, optional `qwen4exp` shared-expert RHT reuse |
 
 ---
 
@@ -239,5 +251,3 @@ git fetch upstream
 git checkout octaquanta
 git rebase upstream/master
 ```
-
-Because `ODCE8` changes are localized primarily inside `ggml/src/ggml-cuda/odce8.cu` and small guards in `qwen4exp.cpp` / `ggml-cuda.cu`, rebasing onto upstream `master` stays straightforward.
