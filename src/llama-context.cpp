@@ -2004,11 +2004,48 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
         return false;
     }
-    // a reader may still read these rows
+    // a reader or prior async D2D copy may still touch these rows
+    if (ev_h_nextn_written_recorded) {
+        ggml_backend_event_synchronize(ev_h_nextn_written.get());
+    }
     if (ev_h_nextn_read_recorded) {
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
     }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+    return true;
+}
+
+bool llama_context::copy_h_nextn_row(int64_t dst_row, int64_t src_row) {
+    if (h_nextn_dev == nullptr || h_nextn_backend == nullptr ||
+            dst_row < 0 || src_row < 0 ||
+            dst_row >= h_nextn_dev->ne[1] || src_row >= h_nextn_dev->ne[1]) {
+        return false;
+    }
+    if (dst_row == src_row) {
+        return true;
+    }
+    if (ev_h_nextn_written_recorded) {
+        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_written.get());
+    }
+    if (ev_h_nextn_read_recorded) {
+        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    }
+    ggml_init_params params = {
+        /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_v(ggml_init(params));
+    if (!ctx_v) {
+        return false;
+    }
+    ggml_tensor * src_v = ggml_view_2d(ctx_v.get(), h_nextn_dev, h_nextn_dev->ne[0], 1, h_nextn_dev->nb[1], src_row * h_nextn_dev->nb[1]);
+    ggml_tensor * dst_v = ggml_view_2d(ctx_v.get(), h_nextn_dev, h_nextn_dev->ne[0], 1, h_nextn_dev->nb[1], dst_row * h_nextn_dev->nb[1]);
+    ggml_backend_view_init(src_v);
+    ggml_backend_view_init(dst_v);
+    ggml_backend_tensor_copy_async(h_nextn_backend, h_nextn_backend, src_v, dst_v);
+    ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+    ev_h_nextn_written_recorded = true;
     return true;
 }
 
@@ -5254,6 +5291,10 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
     return ctx->set_h_nextn_rows(row0, n_rows, data);
+}
+
+bool llama_copy_embeddings_nextn_row(llama_context * ctx, int64_t dst_row, int64_t src_row) {
+    return ctx->copy_h_nextn_row(dst_row, src_row);
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
