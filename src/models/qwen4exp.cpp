@@ -1646,15 +1646,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     ggml_tensor * moe_out = nullptr;
     ggml_tensor * shared_cur_rot = nullptr;
     if (model.layers[il].ffn_gate_exps && model.layers[il].ffn_gate_exps->type == GGML_TYPE_ODCE8_3B) {
-        // Standard Qwen4 softmax top-K router
+        // Fused 1-warp Qwen4 softmax top-K router (replaces 6 launches/layer with 1!)
         ggml_tensor * logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
-        ggml_tensor * probs  = ggml_soft_max(ctx0, logits);
-        ggml_tensor * sel    = ggml_top_k(ctx0, probs, n_expert_used);
-        ggml_tensor * w      = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs, 1, n_expert, probs->ne[1]), sel);
-        w = ggml_reshape_2d(ctx0, w, n_expert_used, probs->ne[1]);
-        ggml_tensor * w_sum = ggml_sum_rows(ctx0, w);
-        w_sum = ggml_clamp(ctx0, w_sum, 6.103515625e-5f, INFINITY);
-        w = ggml_div(ctx0, w, w_sum);
+        ggml_tensor * rw     = ggml_odce8_moe_router(ctx0, logits, n_expert_used);
 
         const int64_t H = cur->ne[0];
         const int64_t I = model.layers[il].ffn_gate_exps->ne[1];
@@ -1666,13 +1660,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         ggml_tensor * gu_rot  = ggml_odce8_moe_gate_up(ctx0,
                 model.layers[il].ffn_gate_exps,
                 model.layers[il].ffn_up_exps,
-                cur_rot, sel,
+                cur_rot, rw,
                 model.layers[il].ffn_gate_exps_2b,
                 model.layers[il].ffn_up_exps_2b);
         ggml_tensor * act_rot = ggml_odce8_rht_swiglu_rht(ctx0, gu_rot, signs_I);
         ggml_tensor * dn_rot  = ggml_odce8_moe_down_accum(ctx0,
                 model.layers[il].ffn_down_exps,
-                act_rot, sel, w,
+                act_rot, rw, rw,
                 model.layers[il].ffn_down_exps_2b);
         moe_out = ggml_odce8_rht(ctx0, dn_rot, signs_H, 1);
     } else {

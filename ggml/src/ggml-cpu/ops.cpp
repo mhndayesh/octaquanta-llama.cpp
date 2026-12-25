@@ -12065,7 +12065,8 @@ void ggml_compute_forward_odce8_moe_gate_up(const ggml_compute_params * params, 
     const int64_t H = g3->ne[0];
     const int64_t I = g3->ne[1];
     const int64_t n_hot = g3->ne[2];
-    const int64_t K = ids->ne[0];
+    const bool packed = (ids->type == GGML_TYPE_F32);
+    const int64_t K = packed ? (ids->ne[0] / 2) : ids->ne[0];
     const int64_t T = ids->ne[1];
     const int64_t KT = K * T;
     const size_t row_bytes_3b = ggml_row_size(GGML_TYPE_ODCE8_3B, H);
@@ -12081,7 +12082,15 @@ void ggml_compute_forward_odce8_moe_gate_up(const ggml_compute_params * params, 
     std::vector<float> wr(H);
     for (int64_t idx = params->ith; idx < KT; idx += params->nth) {
         int64_t t = idx / K;
-        int32_t e = ip[idx];
+        int64_t k = idx % K;
+        int32_t e = packed ? ip[t * (2 * K) + K + k] : ip[idx];
+        if (e < 0) {
+            for (int64_t r = 0; r < I; ++r) {
+                go[idx * I + r] = 0.0f;
+                uo[idx * I + r] = 0.0f;
+            }
+            continue;
+        }
         const float * xt = xp + t * H;
         for (int64_t r = 0; r < I; ++r) {
             if (e < n_hot || !g2p) {
@@ -12113,7 +12122,8 @@ void ggml_compute_forward_odce8_moe_down_accum(const ggml_compute_params * param
     const int64_t I = d3->ne[0];
     const int64_t H = d3->ne[1];
     const int64_t n_hot = d3->ne[2];
-    const int64_t K = ids->ne[0];
+    const bool packed = (ids->type == GGML_TYPE_F32);
+    const int64_t K = packed ? (ids->ne[0] / 2) : ids->ne[0];
     const int64_t T = ids->ne[1];
     const size_t row_bytes_3b = ggml_row_size(GGML_TYPE_ODCE8_3B, I);
     const size_t row_bytes_2b = ggml_row_size(GGML_TYPE_ODCE8_2B, I);
@@ -12129,8 +12139,9 @@ void ggml_compute_forward_odce8_moe_down_accum(const ggml_compute_params * param
         int64_t r = tr % H;
         float acc = 0.0f;
         for (int64_t k = 0; k < K; ++k) {
-            int32_t e = ip[t * K + k];
-            float wk = wp[t * K + k];
+            int32_t e = packed ? ip[t * (2 * K) + K + k] : ip[t * K + k];
+            if (e < 0) continue;
+            float wk = packed ? wp[t * (2 * K) + k] : wp[t * K + k];
             const float * ak = ap + (t * K + k) * I;
             if (e < n_hot || !d2p) {
                 dequantize_row_odce8_3b((const block_odce8_3b *) (d3p + ((size_t) e * H + r) * row_bytes_3b), wr.data(), I);
@@ -12143,6 +12154,82 @@ void ggml_compute_forward_odce8_moe_down_accum(const ggml_compute_params * param
             acc += wk * dot;
         }
         out[t * H + r] = acc;
+    }
+}
+
+void ggml_compute_forward_odce8_moe_router(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * logits = dst->src[0];
+    const int64_t n_expert = logits->ne[0];
+    const int64_t T = logits->ne[1];
+    const int32_t K = ggml_get_op_params_i32(dst, 0);
+    const float * lp = (const float *) logits->data;
+    float * out_f = (float *) dst->data;
+    int32_t * out_i = (int32_t *) dst->data;
+
+    static float min_weight = -1.0f;
+    static int32_t min_k = 1;
+    if (min_weight < 0.0f) {
+        const char * mw = getenv("ODCE8_MOE_MIN_WEIGHT");
+        min_weight = mw ? (float) atof(mw) : 0.0f;
+        const char * mk = getenv("ODCE8_MOE_MIN_K");
+        min_k = mk ? atoi(mk) : 1;
+    }
+    const int32_t eff_min_k = (min_k < 1) ? 1 : ((min_k > K) ? K : min_k);
+
+    std::vector<float> probs(n_expert);
+    std::vector<float> top_p(K);
+    std::vector<int32_t> top_e(K);
+    for (int64_t t = params->ith; t < T; t += params->nth) {
+        const float * row = lp + t * n_expert;
+        float mx = -INFINITY;
+        for (int64_t e = 0; e < n_expert; ++e) {
+            if (row[e] > mx) mx = row[e];
+        }
+        float sp = 0.0f;
+        for (int64_t e = 0; e < n_expert; ++e) {
+            probs[e] = expf(row[e] - mx);
+            sp += probs[e];
+        }
+        const float inv_sp = (sp > 0.0f) ? (1.0f / sp) : 0.0f;
+        for (int64_t e = 0; e < n_expert; ++e) {
+            probs[e] *= inv_sp;
+        }
+        for (int32_t k = 0; k < K; ++k) {
+            float bp = -1.0f;
+            int32_t be = 0;
+            for (int64_t e = 0; e < n_expert; ++e) {
+                if (probs[e] > bp) {
+                    bp = probs[e];
+                    be = (int32_t) e;
+                }
+            }
+            top_p[k] = bp;
+            top_e[k] = be;
+            probs[be] = -1.0f;
+        }
+        float s = 0.0f;
+        for (int32_t k = 0; k < K; ++k) s += top_p[k];
+        if (s < 6.103515625e-5f) s = 6.103515625e-5f;
+        if (min_weight > 0.0f) {
+            bool dropped = false;
+            for (int32_t k = eff_min_k; k < K; ++k) {
+                if (top_p[k] / s < min_weight) {
+                    top_p[k] = 0.0f;
+                    top_e[k] = -1;
+                    dropped = true;
+                }
+            }
+            if (dropped) {
+                s = 0.0f;
+                for (int32_t k = 0; k < K; ++k) s += top_p[k];
+                if (s < 6.103515625e-5f) s = 6.103515625e-5f;
+            }
+        }
+        const int64_t base = t * (2 * (int64_t) K);
+        for (int32_t k = 0; k < K; ++k) {
+            out_f[base + k] = top_p[k] / s;
+            out_i[base + K + k] = top_e[k];
+        }
     }
 }
 

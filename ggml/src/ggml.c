@@ -1157,9 +1157,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "ODCE8_RHT_SWIGLU_RHT",
     "ODCE8_MOE_GATE_UP",
     "ODCE8_MOE_DOWN_ACCUM",
+    "ODCE8_MOE_ROUTER",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1279,9 +1280,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "odce8_rht_swiglu_rht(gu_rot, signs)",
     "odce8_moe_gate_up(g3, u3, x_rot, ids, g2, u2)",
     "odce8_moe_down_accum(d3, act_rot, ids, w, d2)",
+    "odce8_moe_router(logits, k)",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6948,14 +6950,14 @@ struct ggml_tensor * ggml_odce8_moe_gate_up(
         struct ggml_tensor  * up_2b) {
     GGML_ASSERT(gate_3b->type == GGML_TYPE_ODCE8_3B && up_3b->type == GGML_TYPE_ODCE8_3B);
     GGML_ASSERT(x_rot->type == GGML_TYPE_F32);
-    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 || ids->type == GGML_TYPE_F32);
     GGML_ASSERT(gate_3b->ne[0] == x_rot->ne[0]);
     if (gate_2b || up_2b) {
         GGML_ASSERT(gate_2b && up_2b);
         GGML_ASSERT(gate_2b->type == GGML_TYPE_ODCE8_2B && up_2b->type == GGML_TYPE_ODCE8_2B);
     }
     const int64_t I = gate_3b->ne[1];
-    const int64_t K = ids->ne[0];
+    const int64_t K = (ids->type == GGML_TYPE_F32) ? (ids->ne[0] / 2) : ids->ne[0];
     const int64_t T = ids->ne[1];
     struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, I, K, T, 2);
     result->op     = GGML_OP_ODCE8_MOE_GATE_UP;
@@ -6978,7 +6980,7 @@ struct ggml_tensor * ggml_odce8_moe_down_accum(
         struct ggml_tensor  * down_2b) {
     GGML_ASSERT(down_3b->type == GGML_TYPE_ODCE8_3B);
     GGML_ASSERT(act_rot->type == GGML_TYPE_F32);
-    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 || ids->type == GGML_TYPE_F32);
     GGML_ASSERT(weights->type == GGML_TYPE_F32);
     if (down_2b) {
         GGML_ASSERT(down_2b->type == GGML_TYPE_ODCE8_2B);
@@ -6992,6 +6994,21 @@ struct ggml_tensor * ggml_odce8_moe_down_accum(
     result->src[2] = ids;
     result->src[3] = weights;
     result->src[4] = down_2b;
+    return result;
+}
+
+// ggml_odce8_moe_router
+struct ggml_tensor * ggml_odce8_moe_router(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * logits,
+        int32_t               top_k) {
+    GGML_ASSERT(logits->type == GGML_TYPE_F32);
+    GGML_ASSERT(top_k > 0 && top_k <= logits->ne[0]);
+    const int64_t T = logits->ne[1];
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) 2 * top_k, T);
+    result->op     = GGML_OP_ODCE8_MOE_ROUTER;
+    result->src[0] = logits;
+    ggml_set_op_params_i32(result, 0, top_k);
     return result;
 }
 

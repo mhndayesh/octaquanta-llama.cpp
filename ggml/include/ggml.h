@@ -444,6 +444,7 @@ extern "C" {
         GGML_OP_ODCE8_RHT_SWIGLU_RHT,
         GGML_OP_ODCE8_MOE_GATE_UP,
         GGML_OP_ODCE8_MOE_DOWN_ACCUM,
+        GGML_OP_ODCE8_MOE_ROUTER,
 
         GGML_OP_COUNT,
     };
@@ -2588,6 +2589,11 @@ extern "C" {
             struct ggml_tensor  * ids,
             struct ggml_tensor  * weights,
             struct ggml_tensor  * down_2b);
+
+    GGML_API struct ggml_tensor * ggml_odce8_moe_router(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * logits,
+            int32_t               top_k);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)

@@ -112,6 +112,7 @@ void ggml_compute_forward_odce8_rht(const struct ggml_compute_params * params, s
 void ggml_compute_forward_odce8_rht_swiglu_rht(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_odce8_moe_gate_up(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_odce8_moe_down_accum(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_odce8_moe_router(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_top_k_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);

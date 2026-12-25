@@ -527,6 +527,26 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
+    // Fast portable F32 GEMV for MoE router (2048x256, T <= 8) — avoids hipBLAS/cuBLAS F32 cold cliff
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src1->ne[1] <= 8 && src0->ne[1] >= 2 && src0->ne[1] <= 512 && src0->ne[0] >= 512 && (src0->ne[0] & 3) == 0 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        ggml_cuda_op_odce8_f32_gemv_small_m(ctx, src0, src1, dst);
+        return false;
+    }
+
+    // RDNA4 WMMA FP16xFP16->FP32 for MoE router prefill (2048x256, T > 8); falls back to cuBLAS/hipBLAS on other GPUs
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src1->ne[1] > 8 && src0->ne[1] <= 512 &&
+        (src0->ne[0] % 16) == 0 && (src0->ne[1] % 16) == 0 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        if (ggml_cuda_op_odce8_f32_gemm_wmma(ctx, src0, src1, dst)) {
+            return false;
+        }
+    }
+
     // RDNA4 WMMA F16 x F32 -> F32 for H-SVD prefill (T > 8, thin M or K)
     if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         src1->ne[1] > 8 && (src0->ne[1] <= 256 || src0->ne[0] <= 256) &&
