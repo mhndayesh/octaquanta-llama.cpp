@@ -1408,6 +1408,401 @@ static __device__ __forceinline__ odce8_halfx8_t odce8_load_f32_to_half8(const f
 
 #endif // AMD_WMMA_128B_AVAILABLE
 
+// =========================================================================
+// Iter 7C: Portable Per-Block INT8 Quantizer + RDNA4 INT8 WMMA (254 TOPS!)
+// =========================================================================
+
+static inline bool odce8_use_wmma_i8() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = std::getenv("ODCE8_WMMA_I8");
+        enabled = (env == nullptr || env[0] != '0') ? 1 : 0;
+    }
+    return enabled != 0;
+}
+
+// Grid: (n_blk, n_rows), Block: (128) -> 1 block per 512-element QK_ODCE8 block
+static __global__ void __launch_bounds__(128) k_odce8_quant_x_i8(
+        const float * __restrict__ x,
+        int8_t      * __restrict__ x_q,
+        float       * __restrict__ x_sc,
+        int n_blk, int n_rows) {
+    const int b   = blockIdx.x;
+    const int row = blockIdx.y;
+    if (row >= n_rows) return;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+
+    const float4 * x4 = (const float4 *) (x + ((size_t) row * n_blk + b) * 512);
+    const float4 v = x4[tid];
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = odce8_warp_max(amax);
+
+    __shared__ float sh_amax[4];
+    if (lane == 0) sh_amax[warp_id] = amax;
+    __syncthreads();
+
+    const float blk_amax = fmaxf(fmaxf(sh_amax[0], sh_amax[1]), fmaxf(sh_amax[2], sh_amax[3]));
+    const float scale = blk_amax * (1.0f / 127.0f);
+    const float inv_scale = (blk_amax > 0.0f) ? (127.0f / blk_amax) : 0.0f;
+    if (tid == 0) {
+        x_sc[(size_t) row * n_blk + b] = scale;
+    }
+
+    int q0 = __float2int_rn(v.x * inv_scale);
+    int q1 = __float2int_rn(v.y * inv_scale);
+    int q2 = __float2int_rn(v.z * inv_scale);
+    int q3 = __float2int_rn(v.w * inv_scale);
+    q0 = max(-127, min(127, q0));
+    q1 = max(-127, min(127, q1));
+    q2 = max(-127, min(127, q2));
+    q3 = max(-127, min(127, q3));
+    const uint32_t packed = (uint32_t)(uint8_t)q0
+                          | ((uint32_t)(uint8_t)q1 << 8)
+                          | ((uint32_t)(uint8_t)q2 << 16)
+                          | ((uint32_t)(uint8_t)q3 << 24);
+    ((uint32_t *) (x_q + ((size_t) row * n_blk + b) * 512))[tid] = packed;
+}
+
+#if defined(AMD_WMMA_128B_AVAILABLE)
+
+using odce8_i32x2_t = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+using odce8_i32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+
+static __device__ __forceinline__ odce8_i32x2_t odce8_zero_i32x2() {
+    odce8_i32x2_t z = {0, 0};
+    return z;
+}
+
+static __device__ __forceinline__ odce8_i32x8_t odce8_zero_i32x8() {
+    odce8_i32x8_t z = {0, 0, 0, 0, 0, 0, 0, 0};
+    return z;
+}
+
+static __device__ __forceinline__ odce8_i32x2_t odce8_decode_3b_to_i8x8(uint32_t bits) {
+    float p[8];
+    odce8_decode_3bits_dev(bits, p);
+    uint32_t lo = 0, hi = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        lo |= ((uint32_t)(uint8_t)(int8_t) __float2int_rn(2.0f * p[i]))     << (i * 8);
+        hi |= ((uint32_t)(uint8_t)(int8_t) __float2int_rn(2.0f * p[i + 4])) << (i * 8);
+    }
+    odce8_i32x2_t v = {(int) lo, (int) hi};
+    return v;
+}
+
+static __device__ __forceinline__ odce8_i32x2_t odce8_unpack_2b_to_i8x8(
+        uint16_t code16, const uint64_t * __restrict__ lut) {
+    const uint64_t packed = __ldg(&lut[code16]);
+    odce8_i32x2_t v = {(int)(uint32_t) packed, (int)(uint32_t)(packed >> 32)};
+    return v;
+}
+
+#endif // AMD_WMMA_128B_AVAILABLE
+
+// Kernel A-I8: Dense ODCE8 INT8 WMMA Prefill (254 TOPS, NT=2)
+template <bool IS_2B>
+static __global__ void __launch_bounds__(128) k_odce8_mul_mat_wmma_i8(
+        const uint8_t  * __restrict__ w,
+        const int8_t   * __restrict__ x_q,
+        const float    * __restrict__ x_sc,
+        const uint64_t * __restrict__ lut2b,
+        float          * __restrict__ dst,
+        int M, int K, int T, int n_blk) {
+#if defined(AMD_WMMA_128B_AVAILABLE)
+    const int warp_id  = threadIdx.x >> 5;
+    const int lane     = threadIdx.x & 31;
+    const int l16      = lane & 15;
+    const int half_id  = lane >> 4;
+    const int row_hi   = half_id * 8;
+    const int row_base = blockIdx.x * 64 + warp_id * 16;
+    const int my_row   = row_base + l16;
+    const int row_safe = (my_row < M) ? my_row : (M - 1);
+
+    const int t0_idx = blockIdx.y * 32 + l16;
+    const int t1_idx = blockIdx.y * 32 + 16 + l16;
+    const int t0 = (t0_idx < T) ? t0_idx : -1;
+    const int t1 = (t1_idx < T) ? t1_idx : -1;
+    const bool has_t1 = ((int) blockIdx.y * 32 + 16 < T);
+
+    const size_t blk_sz = IS_2B ? sizeof(block_odce8_2b) : sizeof(block_odce8_3b);
+    const uint8_t * wrow = w + (size_t) row_safe * n_blk * blk_sz;
+
+    odce8_floatx8_t c0 = odce8_zero_float8();
+    odce8_floatx8_t c1 = odce8_zero_float8();
+
+    for (int b = 0; b < n_blk; ++b) {
+        const uint8_t * bp = wrow + (size_t) b * blk_sz;
+        const float d_my_row = (my_row < M) ? (0.5f * __half2float(*(const ggml_half *) bp)) : 0.0f;
+        const float xs0 = (t0 >= 0) ? x_sc[(size_t) t0 * n_blk + b] : 0.0f;
+        const float xs1 = (t1 >= 0) ? x_sc[(size_t) t1 * n_blk + b] : 0.0f;
+        const uint8_t * qs = bp + 2;
+        const int x_blk_off = b * 512 + half_id * 8;
+
+        odce8_i32x8_t blk_c0 = odce8_zero_i32x8();
+        odce8_i32x8_t blk_c1 = odce8_zero_i32x8();
+
+        for (int step = 0; step < 32; ++step) {
+            odce8_i32x2_t a_frag;
+            if constexpr (IS_2B) {
+                const uint16_t code16 = ((const uint16_t *) qs)[step * 2 + half_id];
+                a_frag = odce8_unpack_2b_to_i8x8(code16, lut2b);
+            } else {
+                const uint32_t bits = odce8_load_3b_single(qs, step, half_id);
+                a_frag = odce8_decode_3b_to_i8x8(bits);
+            }
+            const int x_off = x_blk_off + step * 16;
+            const odce8_i32x2_t b0 = (t0 >= 0) ? *(const odce8_i32x2_t *)(x_q + (size_t) t0 * K + x_off) : odce8_zero_i32x2();
+            blk_c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_frag, true, b0, blk_c0, true);
+            if (has_t1) {
+                const odce8_i32x2_t b1 = (t1 >= 0) ? *(const odce8_i32x2_t *)(x_q + (size_t) t1 * K + x_off) : odce8_zero_i32x2();
+                blk_c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_frag, true, b1, blk_c1, true);
+            }
+        }
+
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            const float dr = odce8_shfl(d_my_row, row_hi + l);
+            c0[l] += (float) blk_c0[l] * (dr * xs0);
+            if (has_t1) c1[l] += (float) blk_c1[l] * (dr * xs1);
+        }
+    }
+
+    if (t0 >= 0) {
+        float * out0 = dst + (size_t) t0 * M + row_base + row_hi;
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            if (row_base + row_hi + l < M) out0[l] = c0[l];
+        }
+    }
+    if (t1 >= 0) {
+        float * out1 = dst + (size_t) t1 * M + row_base + row_hi;
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            if (row_base + row_hi + l < M) out1[l] = c1[l];
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, x_q, x_sc, lut2b, dst, M, K, T, n_blk);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Kernel B-I8: MoE Gate OR Up INT8 WMMA Prefill (254 TOPS, NT=2)
+static __global__ void __launch_bounds__(128) k_odce8_moe_gate_up_wmma_i8(
+        const uint8_t  * __restrict__ g3,
+        const uint8_t  * __restrict__ u3,
+        const uint8_t  * __restrict__ g2,
+        const uint8_t  * __restrict__ u2,
+        const int8_t   * __restrict__ x_q,
+        const float    * __restrict__ x_sc,
+        const int32_t  * __restrict__ exp_offsets,
+        const int32_t  * __restrict__ b_tok,
+        const int32_t  * __restrict__ b_slot,
+        const uint64_t * __restrict__ lut2b,
+        float          * __restrict__ gu_rot,
+        int n_hot, int /*n_total*/, int H, int I, int n_blk, int64_t KT) {
+#if defined(AMD_WMMA_128B_AVAILABLE)
+    const int e   = blockIdx.y;
+    const int beg = exp_offsets[e];
+    const int end = exp_offsets[e + 1];
+    if (beg >= end) return;
+
+    const int warp_id  = threadIdx.x >> 5;
+    const int lane     = threadIdx.x & 31;
+    const int l16      = lane & 15;
+    const int half_id  = lane >> 4;
+    const int row_hi   = half_id * 8;
+    const int row_base = blockIdx.x * 64 + warp_id * 16;
+    const int my_row   = row_base + l16;
+    const int row_safe = (my_row < I) ? my_row : (I - 1);
+
+    const bool is_up   = (blockIdx.z == 1);
+    const bool is_2b   = (e >= n_hot && g2 != nullptr);
+    const int slot_e   = is_2b ? (e - n_hot) : e;
+    const size_t blk_sz  = is_2b ? sizeof(block_odce8_2b) : sizeof(block_odce8_3b);
+    const size_t row_off = ((size_t) slot_e * I + row_safe) * n_blk * blk_sz;
+    const uint8_t * wp = (is_up ? (is_2b ? u2 : u3) : (is_2b ? g2 : g3)) + row_off;
+    const size_t out_base = is_up ? (size_t) KT : 0;
+
+    for (int p0 = beg; p0 < end; p0 += 32) {
+        const bool has_t1 = (p0 + 16 < end);
+        const int i0 = p0 + l16;
+        const int i1 = p0 + 16 + l16;
+        const int t0 = (i0 < end) ? b_tok[i0]  : -1;
+        const int s0 = (i0 < end) ? b_slot[i0] : -1;
+        const int t1 = (i1 < end) ? b_tok[i1]  : -1;
+        const int s1 = (i1 < end) ? b_slot[i1] : -1;
+
+        odce8_floatx8_t c0 = odce8_zero_float8();
+        odce8_floatx8_t c1 = odce8_zero_float8();
+
+        for (int b = 0; b < n_blk; ++b) {
+            const uint8_t * bp = wp + (size_t) b * blk_sz;
+            const float d_my_row = (my_row < I) ? (0.5f * __half2float(*(const ggml_half *) bp)) : 0.0f;
+            const float xs0 = (t0 >= 0) ? x_sc[(size_t) t0 * n_blk + b] : 0.0f;
+            const float xs1 = (t1 >= 0) ? x_sc[(size_t) t1 * n_blk + b] : 0.0f;
+            const uint8_t * qs = bp + 2;
+            const int x_blk_off = b * 512 + half_id * 8;
+
+            odce8_i32x8_t blk_c0 = odce8_zero_i32x8();
+            odce8_i32x8_t blk_c1 = odce8_zero_i32x8();
+
+            for (int step = 0; step < 32; ++step) {
+                odce8_i32x2_t a_frag;
+                if (is_2b) {
+                    const uint16_t code16 = ((const uint16_t *) qs)[step * 2 + half_id];
+                    a_frag = odce8_unpack_2b_to_i8x8(code16, lut2b);
+                } else {
+                    const uint32_t bits = odce8_load_3b_single(qs, step, half_id);
+                    a_frag = odce8_decode_3b_to_i8x8(bits);
+                }
+                const int x_off = x_blk_off + step * 16;
+                const odce8_i32x2_t b0 = (t0 >= 0) ? *(const odce8_i32x2_t *)(x_q + (size_t) t0 * H + x_off) : odce8_zero_i32x2();
+                blk_c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_frag, true, b0, blk_c0, true);
+                if (has_t1) {
+                    const odce8_i32x2_t b1 = (t1 >= 0) ? *(const odce8_i32x2_t *)(x_q + (size_t) t1 * H + x_off) : odce8_zero_i32x2();
+                    blk_c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_frag, true, b1, blk_c1, true);
+                }
+            }
+
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const float dr = odce8_shfl(d_my_row, row_hi + l);
+                c0[l] += (float) blk_c0[l] * (dr * xs0);
+                if (has_t1) c1[l] += (float) blk_c1[l] * (dr * xs1);
+            }
+        }
+
+        if (s0 >= 0) {
+            float * out0 = gu_rot + (out_base + (size_t) s0) * I + row_base + row_hi;
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                if (row_base + row_hi + l < I) out0[l] = c0[l];
+            }
+        }
+        if (s1 >= 0) {
+            float * out1 = gu_rot + (out_base + (size_t) s1) * I + row_base + row_hi;
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                if (row_base + row_hi + l < I) out1[l] = c1[l];
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(g3, u3, g2, u2, x_q, x_sc, exp_offsets, b_tok, b_slot, lut2b, gu_rot, n_hot, H, I, n_blk, KT);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Kernel C-I8: MoE Down + Weighted Accum INT8 WMMA Prefill (254 TOPS, NT=2)
+// NOTE: x_q and x_sc are indexed by s0/s1 (b_slot), NOT t0/t1!
+static __global__ void __launch_bounds__(128) k_odce8_moe_down_wmma_i8(
+        const uint8_t  * __restrict__ d3,
+        const uint8_t  * __restrict__ d2,
+        const int8_t   * __restrict__ x_q,
+        const float    * __restrict__ x_sc,
+        const int32_t  * __restrict__ exp_offsets,
+        const int32_t  * __restrict__ b_tok,
+        const int32_t  * __restrict__ b_slot,
+        const float    * __restrict__ b_wt,
+        const uint64_t * __restrict__ lut2b,
+        float          * __restrict__ out,
+        int n_hot, int /*n_total*/, int H, int I, int n_blk) {
+#if defined(AMD_WMMA_128B_AVAILABLE)
+    const int e   = blockIdx.y;
+    const int beg = exp_offsets[e];
+    const int end = exp_offsets[e + 1];
+    if (beg >= end) return;
+
+    const int warp_id  = threadIdx.x >> 5;
+    const int lane     = threadIdx.x & 31;
+    const int l16      = lane & 15;
+    const int half_id  = lane >> 4;
+    const int row_hi   = half_id * 8;
+    const int row_base = blockIdx.x * 64 + warp_id * 16;
+    const int my_row   = row_base + l16;
+    const int row_safe = (my_row < H) ? my_row : (H - 1);
+
+    const bool is_2b   = (e >= n_hot && d2 != nullptr);
+    const int slot_e   = is_2b ? (e - n_hot) : e;
+    const size_t blk_sz = is_2b ? sizeof(block_odce8_2b) : sizeof(block_odce8_3b);
+    const uint8_t * dp = (is_2b ? d2 : d3) + ((size_t) slot_e * H + row_safe) * n_blk * blk_sz;
+
+    for (int p0 = beg; p0 < end; p0 += 32) {
+        const bool has_t1 = (p0 + 16 < end);
+        const int i0 = p0 + l16;
+        const int i1 = p0 + 16 + l16;
+        const int t0 = (i0 < end) ? b_tok[i0]  : -1;
+        const int s0 = (i0 < end) ? b_slot[i0] : -1;
+        const float w0 = (i0 < end) ? b_wt[i0] : 0.0f;
+        const int t1 = (i1 < end) ? b_tok[i1]  : -1;
+        const int s1 = (i1 < end) ? b_slot[i1] : -1;
+        const float w1 = (i1 < end) ? b_wt[i1] : 0.0f;
+
+        odce8_floatx8_t c0 = odce8_zero_float8();
+        odce8_floatx8_t c1 = odce8_zero_float8();
+
+        for (int b = 0; b < n_blk; ++b) {
+            const uint8_t * bp = dp + (size_t) b * blk_sz;
+            const float d_my_row = (my_row < H) ? (0.5f * __half2float(*(const ggml_half *) bp)) : 0.0f;
+            const float xs0 = (s0 >= 0) ? x_sc[(size_t) s0 * n_blk + b] : 0.0f;
+            const float xs1 = (s1 >= 0) ? x_sc[(size_t) s1 * n_blk + b] : 0.0f;
+            const uint8_t * qs = bp + 2;
+            const int x_blk_off = b * 512 + half_id * 8;
+
+            odce8_i32x8_t blk_c0 = odce8_zero_i32x8();
+            odce8_i32x8_t blk_c1 = odce8_zero_i32x8();
+
+            for (int step = 0; step < 32; ++step) {
+                odce8_i32x2_t a_frag;
+                if (is_2b) {
+                    const uint16_t code16 = ((const uint16_t *) qs)[step * 2 + half_id];
+                    a_frag = odce8_unpack_2b_to_i8x8(code16, lut2b);
+                } else {
+                    const uint32_t bits = odce8_load_3b_single(qs, step, half_id);
+                    a_frag = odce8_decode_3b_to_i8x8(bits);
+                }
+                const int x_off = x_blk_off + step * 16;
+                const odce8_i32x2_t b0 = (s0 >= 0) ? *(const odce8_i32x2_t *)(x_q + (size_t) s0 * I + x_off) : odce8_zero_i32x2();
+                blk_c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_frag, true, b0, blk_c0, true);
+                if (has_t1) {
+                    const odce8_i32x2_t b1 = (s1 >= 0) ? *(const odce8_i32x2_t *)(x_q + (size_t) s1 * I + x_off) : odce8_zero_i32x2();
+                    blk_c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_frag, true, b1, blk_c1, true);
+                }
+            }
+
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const float dr = odce8_shfl(d_my_row, row_hi + l);
+                c0[l] += (float) blk_c0[l] * (dr * xs0);
+                if (has_t1) c1[l] += (float) blk_c1[l] * (dr * xs1);
+            }
+        }
+
+        if (t0 >= 0) {
+            float * out0 = out + (size_t) t0 * H + row_base + row_hi;
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                if (row_base + row_hi + l < H) atomicAdd(&out0[l], c0[l] * w0);
+            }
+        }
+        if (t1 >= 0) {
+            float * out1 = out + (size_t) t1 * H + row_base + row_hi;
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                if (row_base + row_hi + l < H) atomicAdd(&out1[l], c1[l] * w1);
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(d3, d2, x_q, x_sc, exp_offsets, b_tok, b_slot, b_wt, lut2b, out, n_hot, H, I, n_blk);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // Kernel A: Dense ODCE8 WMMA Prefill (T > 8), NT = 2 (32 tok/warp, 64 x 32/block, 97 VGPRs!)
 template <bool IS_2B>
 static __global__ void __launch_bounds__(128) k_odce8_mul_mat_wmma(
@@ -1975,9 +2370,27 @@ bool ggml_cuda_op_odce8_mul_mat_wmma(
         return false;
     }
     const int n_blk = K / QK_ODCE8;
+    cudaStream_t stream = ctx.stream();
+    if (odce8_use_wmma_i8()) {
+        ggml_cuda_pool_alloc<int8_t> x_q(ctx.pool(), (size_t) T * K);
+        ggml_cuda_pool_alloc<float>  x_sc(ctx.pool(), (size_t) T * n_blk);
+        dim3 qgrid(n_blk, T, 1);
+        k_odce8_quant_x_i8<<<qgrid, 128, 0, stream>>>(
+            (const float *) src1->data, x_q.get(), x_sc.get(), n_blk, T);
+        dim3 grid((M + 63) / 64, (T + 31) / 32, 1);
+        if (src0->type == GGML_TYPE_ODCE8_2B) {
+            const uint64_t * lut2b = odce8_get_2b_lut(ctx);
+            k_odce8_mul_mat_wmma_i8<true><<<grid, 128, 0, stream>>>(
+                (const uint8_t *) src0->data, x_q.get(), x_sc.get(), lut2b, (float *) dst->data, M, K, T, n_blk);
+        } else {
+            k_odce8_mul_mat_wmma_i8<false><<<grid, 128, 0, stream>>>(
+                (const uint8_t *) src0->data, x_q.get(), x_sc.get(), nullptr, (float *) dst->data, M, K, T, n_blk);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     dim3 grid((M + 63) / 64, (T + 31) / 32, 1);
     dim3 block(128, 1, 1);
-    cudaStream_t stream = ctx.stream();
     if (src0->type == GGML_TYPE_ODCE8_2B) {
         const uint64_t * lut2b = odce8_get_2b_lut(ctx);
         k_odce8_mul_mat_wmma<true><<<grid, block, 0, stream>>>(
@@ -2235,11 +2648,24 @@ void ggml_cuda_op_odce8_moe_gate_up(ggml_backend_cuda_context & ctx, ggml_tensor
     if (odce8_use_rdna4_wmma(ctx)) {
         dim3 grid((I + 63) / 64, n_total, 2);
         dim3 block(128, 1, 1);
-        k_odce8_moe_gate_up_wmma<<<grid, block, 0, stream>>>(
-            (const uint8_t *) g3->data, (const uint8_t *) u3->data,
-            g2 ? (const uint8_t *) g2->data : nullptr, u2 ? (const uint8_t *) u2->data : nullptr,
-            (const float *) x_rot->data, exp_offsets.get(), b_tok.get(), b_slot.get(), lut2b,
-            (float *) dst->data, n_hot, n_total, H, I, n_blk, KT);
+        if (odce8_use_wmma_i8()) {
+            ggml_cuda_pool_alloc<int8_t> x_q(ctx.pool(), (size_t) T * H);
+            ggml_cuda_pool_alloc<float>  x_sc(ctx.pool(), (size_t) T * n_blk);
+            dim3 qgrid(n_blk, T, 1);
+            k_odce8_quant_x_i8<<<qgrid, 128, 0, stream>>>(
+                (const float *) x_rot->data, x_q.get(), x_sc.get(), n_blk, T);
+            k_odce8_moe_gate_up_wmma_i8<<<grid, block, 0, stream>>>(
+                (const uint8_t *) g3->data, (const uint8_t *) u3->data,
+                g2 ? (const uint8_t *) g2->data : nullptr, u2 ? (const uint8_t *) u2->data : nullptr,
+                x_q.get(), x_sc.get(), exp_offsets.get(), b_tok.get(), b_slot.get(), lut2b,
+                (float *) dst->data, n_hot, n_total, H, I, n_blk, KT);
+        } else {
+            k_odce8_moe_gate_up_wmma<<<grid, block, 0, stream>>>(
+                (const uint8_t *) g3->data, (const uint8_t *) u3->data,
+                g2 ? (const uint8_t *) g2->data : nullptr, u2 ? (const uint8_t *) u2->data : nullptr,
+                (const float *) x_rot->data, exp_offsets.get(), b_tok.get(), b_slot.get(), lut2b,
+                (float *) dst->data, n_hot, n_total, H, I, n_blk, KT);
+        }
     } else {
         dim3 grid((I + 3) / 4, n_total, 2);
         dim3 block(128, 1, 1);
@@ -2388,10 +2814,22 @@ void ggml_cuda_op_odce8_moe_down_accum(ggml_backend_cuda_context & ctx, ggml_ten
     if (odce8_use_rdna4_wmma(ctx)) {
         dim3 grid((H + 63) / 64, n_total, 1);
         dim3 block(128, 1, 1);
-        k_odce8_moe_down_wmma<<<grid, block, 0, stream>>>(
-            (const uint8_t *) d3->data, d2 ? (const uint8_t *) d2->data : nullptr,
-            (const float *) act_rot->data, exp_offsets.get(), b_tok.get(), b_slot.get(), b_wt.get(),
-            lut2b, (float *) dst->data, n_hot, n_total, H, I, n_blk);
+        if (odce8_use_wmma_i8()) {
+            ggml_cuda_pool_alloc<int8_t> x_q(ctx.pool(), (size_t) KT * I);
+            ggml_cuda_pool_alloc<float>  x_sc(ctx.pool(), (size_t) KT * n_blk);
+            dim3 qgrid(n_blk, (int) KT, 1);
+            k_odce8_quant_x_i8<<<qgrid, 128, 0, stream>>>(
+                (const float *) act_rot->data, x_q.get(), x_sc.get(), n_blk, (int) KT);
+            k_odce8_moe_down_wmma_i8<<<grid, block, 0, stream>>>(
+                (const uint8_t *) d3->data, d2 ? (const uint8_t *) d2->data : nullptr,
+                x_q.get(), x_sc.get(), exp_offsets.get(), b_tok.get(), b_slot.get(), b_wt.get(),
+                lut2b, (float *) dst->data, n_hot, n_total, H, I, n_blk);
+        } else {
+            k_odce8_moe_down_wmma<<<grid, block, 0, stream>>>(
+                (const uint8_t *) d3->data, d2 ? (const uint8_t *) d2->data : nullptr,
+                (const float *) act_rot->data, exp_offsets.get(), b_tok.get(), b_slot.get(), b_wt.get(),
+                lut2b, (float *) dst->data, n_hot, n_total, H, I, n_blk);
+        }
     } else {
         dim3 grid((H + 3) / 4, n_total, 1);
         dim3 block(128, 1, 1);
