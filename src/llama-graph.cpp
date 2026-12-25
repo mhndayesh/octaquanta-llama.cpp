@@ -2433,7 +2433,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor * odce8_cur_rot_in) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2453,7 +2454,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         /* gate_up_exps_b */ nullptr,
         selected_experts_in,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        odce8_cur_rot_in
     );
 }
 
@@ -2480,7 +2482,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps_b,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor * odce8_cur_rot_in) const {
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -2511,7 +2514,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * logits_c = ggml_is_contiguous(logits_f) ? logits_f : ggml_cont(ctx0, logits_f);
             ggml_tensor * rw       = ggml_odce8_moe_router(ctx0, logits_c, (int32_t) n_expert_used);
             ggml_tensor * cur_c    = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
-            ggml_tensor * cur_rot  = ggml_odce8_rht(ctx0, cur_c, it_sh->second, 0);
+            ggml_tensor * cur_rot  = odce8_cur_rot_in ? odce8_cur_rot_in : ggml_odce8_rht(ctx0, cur_c, it_sh->second, 0);
             ggml_tensor * gu_rot   = ggml_odce8_moe_gate_up(ctx0,
                     gate_exps, up_exps, cur_rot, rw, find_2b(gate_exps), find_2b(up_exps));
             ggml_tensor * act_rot  = ggml_odce8_rht_swiglu_rht(ctx0, gu_rot, it_si->second);
@@ -2690,7 +2693,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * ids_c    = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
             ggml_tensor * wts_2d   = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
             ggml_tensor * wts_c    = ggml_is_contiguous(wts_2d) ? wts_2d : ggml_cont(ctx0, wts_2d);
-            ggml_tensor * cur_rot  = ggml_odce8_rht(ctx0, cur_c, it_sh->second, 0);
+            ggml_tensor * cur_rot  = odce8_cur_rot_in ? odce8_cur_rot_in : ggml_odce8_rht(ctx0, cur_c, it_sh->second, 0);
             ggml_tensor * gu_rot   = ggml_odce8_moe_gate_up(ctx0,
                     gate_exps, up_exps, cur_rot, ids_c, find_2b(gate_exps), find_2b(up_exps));
             ggml_tensor * act_rot  = ggml_odce8_rht_swiglu_rht(ctx0, gu_rot, it_si->second);
