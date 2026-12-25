@@ -583,6 +583,10 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_mxfp4_cuda;
         case GGML_TYPE_NVFP4:
             return dequantize_row_nvfp4_cuda;
+        case GGML_TYPE_ODCE8_3B:
+            return ggml_cuda_dequantize_odce8_3b_bf16;
+        case GGML_TYPE_ODCE8_2B:
+            return ggml_cuda_dequantize_odce8_2b_bf16;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_F32:

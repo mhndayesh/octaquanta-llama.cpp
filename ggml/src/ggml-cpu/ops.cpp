@@ -12166,15 +12166,20 @@ void ggml_compute_forward_odce8_moe_router(const ggml_compute_params * params, g
     float * out_f = (float *) dst->data;
     int32_t * out_i = (int32_t *) dst->data;
 
-    static float min_weight = -1.0f;
-    static int32_t min_k = 1;
-    if (min_weight < 0.0f) {
+    struct odce8_router_cfg {
+        float min_weight;
+        int32_t min_k;
+    };
+    static const odce8_router_cfg cfg = []() {
         const char * mw = getenv("ODCE8_MOE_MIN_WEIGHT");
-        min_weight = mw ? (float) atof(mw) : 0.0f;
         const char * mk = getenv("ODCE8_MOE_MIN_K");
-        min_k = mk ? atoi(mk) : 1;
-    }
-    const int32_t eff_min_k = (min_k < 1) ? 1 : ((min_k > K) ? K : min_k);
+        return odce8_router_cfg {
+            mw ? (float) atof(mw) : 0.0f,
+            mk ? atoi(mk) : 1,
+        };
+    }();
+    const float min_weight = cfg.min_weight;
+    const int32_t eff_min_k = (cfg.min_k < 1) ? 1 : ((cfg.min_k > K) ? K : cfg.min_k);
 
     std::vector<float> probs(n_expert);
     std::vector<float> top_p(K);

@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <mutex>
 #include <functional>
 #include <map>
 #include <numeric>
@@ -1589,7 +1590,14 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
 }
 
+static std::mutex g_odce8_engram_mtx;
+
 llama_model::~llama_model() {
+    if (odce8_acquired_engram_signs) {
+        std::lock_guard<std::mutex> lock(g_odce8_engram_mtx);
+        ggml_odce8_release_engram_rht_signs();
+        odce8_acquired_engram_signs = false;
+    }
     for (auto * lora : loras) {
         delete lora;
     }
@@ -2011,6 +2019,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
 
         layers.resize(hparams.n_layer_all);
+
+        // load optional ODC-E8 RHT signs & acquire Engram signs before arch tensor creation
+        load_tensors_odce8(ml);
 
         // call the per-model loading function
         load_arch_tensors(ml);
@@ -2601,15 +2612,120 @@ ggml_tensor * llama_model::add_odce8_rht_signs(const std::string & name, const i
     return s;
 }
 
+void llama_model_base::load_tensors_odce8(llama_model_loader & ml) {
+    // 1. Dynamically load every odce8.rht_signs.<dim> KV array present in the GGUF (any architecture/dim)
+    const int64_t n_kv = gguf_get_n_kv(ml.metadata);
+    const std::string prefix = "odce8.rht_signs.";
+    for (int64_t i = 0; i < n_kv; ++i) {
+        const char * key_c = gguf_get_key(ml.metadata, i);
+        if (!key_c) {
+            continue;
+        }
+        const std::string key(key_c);
+        if (key.rfind(prefix, 0) != 0) {
+            continue;
+        }
+        const int64_t d = std::strtoll(key.c_str() + prefix.size(), nullptr, 10);
+        if (d > 0 && gguf_get_kv_type(ml.metadata, i) == GGUF_TYPE_ARRAY &&
+                gguf_get_arr_type(ml.metadata, i) == GGUF_TYPE_INT8 &&
+                (int64_t) gguf_get_arr_n(ml.metadata, i) == d) {
+            const int8_t * sdata = (const int8_t *) gguf_get_arr_data(ml.metadata, i);
+            add_odce8_rht_signs(key, sdata, d);
+        }
+    }
+
+    // 2. Acquire process-shared 128-pt Engram RHT signs safely if present or if ODCE8_3B_128 tensors exist
+    const int64_t kid_es = gguf_find_key(ml.metadata, "odce8.engram_rht_signs");
+    const bool has_engram_signs = (kid_es >= 0 &&
+            gguf_get_kv_type(ml.metadata, kid_es) == GGUF_TYPE_ARRAY &&
+            gguf_get_arr_type(ml.metadata, kid_es) == GGUF_TYPE_INT8 &&
+            gguf_get_arr_n(ml.metadata, kid_es) == 128);
+    bool has_odce8_3b_128 = false;
+    if (!has_engram_signs) {
+        const int64_t n_tensors = gguf_get_n_tensors(ml.metadata);
+        for (int64_t ti = 0; ti < n_tensors; ++ti) {
+            if (gguf_get_tensor_type(ml.metadata, ti) == GGML_TYPE_ODCE8_3B_128) {
+                has_odce8_3b_128 = true;
+                break;
+            }
+        }
+    }
+    if (has_engram_signs || has_odce8_3b_128) {
+        const int8_t * sdata = has_engram_signs
+            ? (const int8_t *) gguf_get_arr_data(ml.metadata, kid_es)
+            : nullptr;
+        std::lock_guard<std::mutex> lock(g_odce8_engram_mtx);
+        if (!ggml_odce8_acquire_engram_rht_signs(sdata)) {
+            throw std::runtime_error(
+                "ODCE8_3B_128 engram RHT sign conflict: another loaded model uses different odce8.engram_rht_signs");
+        }
+        odce8_acquired_engram_signs = true;
+    }
+}
+
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     const buft_list_t * buft_list_layer = nullptr;
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
-    ggml_tensor * t = ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
-        tn, ne, flags);
+
+    // Generic mixed ODCE8_3B (hot) + ODCE8_2B (cold) MoE expert split for any MoE architecture
+    const bool is_moe_exp_weight =
+        tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 &&
+        ne.size() == 3 &&
+        (tn.tensor == LLM_TENSOR_FFN_GATE_EXPS ||
+         tn.tensor == LLM_TENSOR_FFN_UP_EXPS ||
+         tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS);
+    const LLM_TN_IMPL tn_2b(tn.arch, tn.tensor, "weight_2b", tn.bid, tn.xid);
+    const auto * w_2b_meta = (is_moe_exp_weight && !(flags & llama_model_loader::TENSOR_SKIP))
+        ? ml.get_weight(tn_2b.str().c_str())
+        : nullptr;
+
+    ggml_tensor * t = nullptr;
+    if (w_2b_meta != nullptr) {
+        auto it = ne.begin();
+        const int64_t d0 = *it++;
+        const int64_t d1 = *it++;
+        const int64_t n_total = *it;
+        const int64_t n_cold = w_2b_meta->tensor->ne[2];
+        const int64_t n_hot  = n_total - n_cold;
+        GGML_ASSERT(n_hot > 0 && n_cold > 0);
+        t = ml.create_tensor(
+            hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+            tn, { d0, d1, n_hot }, flags);
+        ggml_tensor * t_2b = ml.create_tensor(
+            hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+            tn_2b, { d0, d1, n_cold }, flags | llama_model_loader::TENSOR_NO_SCALE);
+        if (t != nullptr && t_2b != nullptr) {
+            odce8_exps_2b[t] = t_2b;
+        }
+    } else {
+        t = ml.create_tensor(
+            hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+            tn, ne, flags);
+    }
+
+    // Generic optional ODCE8 low-rank FP16 H-SVD residual auto-loading (<weight>.odc_a / .odc_b) for any architecture
+    if (t != nullptr && !(flags & llama_model_loader::TENSOR_NO_SCALE) &&
+            tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 &&
+            (t->type == GGML_TYPE_ODCE8_3B || t->type == GGML_TYPE_ODCE8_2B) &&
+            ne.size() == 2) {
+        const LLM_TN_IMPL tn_a(tn.arch, tn.tensor, "odc_a", tn.bid, tn.xid);
+        const LLM_TN_IMPL tn_b(tn.arch, tn.tensor, "odc_b", tn.bid, tn.xid);
+        if (const auto * wa = ml.get_weight(tn_a.str().c_str())) {
+            const int64_t r = wa->tensor->ne[0];
+            ggml_tensor * ca = ml.create_tensor(
+                hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+                tn_a, { r, t->ne[1] }, flags | llama_model_loader::TENSOR_NOT_REQUIRED | llama_model_loader::TENSOR_NO_SCALE);
+            ggml_tensor * cb = ml.create_tensor(
+                hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+                tn_b, { t->ne[0], r }, flags | llama_model_loader::TENSOR_NOT_REQUIRED | llama_model_loader::TENSOR_NO_SCALE);
+            if (ca != nullptr && cb != nullptr) {
+                odce8_hsvd[t] = { ca, cb };
+            }
+        }
+    }
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
         return t;

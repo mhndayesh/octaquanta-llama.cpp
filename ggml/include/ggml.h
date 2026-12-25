@@ -2562,6 +2562,8 @@ extern "C" {
 
     // ODC-E8 Voronoi lattice + matrix-free Kronecker Hadamard ops
     GGML_API void ggml_odce8_set_engram_rht_signs(const int8_t signs[128]);
+    GGML_API bool ggml_odce8_acquire_engram_rht_signs(const int8_t signs[128]);
+    GGML_API void ggml_odce8_release_engram_rht_signs(void);
 
     GGML_API struct ggml_tensor * ggml_odce8_rht(
             struct ggml_context * ctx,

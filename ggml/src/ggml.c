@@ -6909,6 +6909,17 @@ struct ggml_tensor * ggml_dsv4_hc_post(
 }
 
 // ggml_odce8_rht
+static inline bool odce8_rht_dim_valid(int64_t dim) {
+    if (dim <= 0) {
+        return false;
+    }
+    int64_t m = dim;
+    while ((m & 1) == 0) {
+        m >>= 1;
+    }
+    return m == 1 || m == 3;
+}
+
 struct ggml_tensor * ggml_odce8_rht(
         struct ggml_context * ctx,
         struct ggml_tensor  * x,
@@ -6917,6 +6928,9 @@ struct ggml_tensor * ggml_odce8_rht(
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(signs_i8->type == GGML_TYPE_I8);
     GGML_ASSERT(signs_i8->ne[0] == x->ne[0]);
+    GGML_ASSERT(odce8_rht_dim_valid(x->ne[0]));
+    GGML_ASSERT(ggml_is_contiguous(x));
+    GGML_ASSERT(ggml_is_contiguous(signs_i8));
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
     result->op     = GGML_OP_ODCE8_RHT;
     result->src[0] = x;
@@ -6934,6 +6948,9 @@ struct ggml_tensor * ggml_odce8_rht_swiglu_rht(
     GGML_ASSERT(gu_rot->ne[3] == 2);
     GGML_ASSERT(signs_i8->type == GGML_TYPE_I8);
     GGML_ASSERT(signs_i8->ne[0] == gu_rot->ne[0]);
+    GGML_ASSERT(odce8_rht_dim_valid(gu_rot->ne[0]));
+    GGML_ASSERT(ggml_is_contiguous(gu_rot));
+    GGML_ASSERT(ggml_is_contiguous(signs_i8));
     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, gu_rot->ne[0], gu_rot->ne[1], gu_rot->ne[2]);
     result->op     = GGML_OP_ODCE8_RHT_SWIGLU_RHT;
     result->src[0] = gu_rot;
@@ -6954,9 +6971,12 @@ struct ggml_tensor * ggml_odce8_moe_gate_up(
     GGML_ASSERT(x_rot->type == GGML_TYPE_F32);
     GGML_ASSERT(ids->type == GGML_TYPE_I32 || ids->type == GGML_TYPE_F32);
     GGML_ASSERT(gate_3b->ne[0] == x_rot->ne[0]);
+    GGML_ASSERT(ggml_is_contiguous(gate_3b) && ggml_is_contiguous(up_3b));
+    GGML_ASSERT(ggml_is_contiguous(x_rot) && ggml_is_contiguous(ids));
     if (gate_2b || up_2b) {
         GGML_ASSERT(gate_2b && up_2b);
         GGML_ASSERT(gate_2b->type == GGML_TYPE_ODCE8_2B && up_2b->type == GGML_TYPE_ODCE8_2B);
+        GGML_ASSERT(ggml_is_contiguous(gate_2b) && ggml_is_contiguous(up_2b));
     }
     const int64_t I = gate_3b->ne[1];
     const int64_t K = (ids->type == GGML_TYPE_F32) ? (ids->ne[0] / 2) : ids->ne[0];
@@ -6984,8 +7004,11 @@ struct ggml_tensor * ggml_odce8_moe_down_accum(
     GGML_ASSERT(act_rot->type == GGML_TYPE_F32);
     GGML_ASSERT(ids->type == GGML_TYPE_I32 || ids->type == GGML_TYPE_F32);
     GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(down_3b) && ggml_is_contiguous(act_rot));
+    GGML_ASSERT(ggml_is_contiguous(ids) && ggml_is_contiguous(weights));
     if (down_2b) {
         GGML_ASSERT(down_2b->type == GGML_TYPE_ODCE8_2B);
+        GGML_ASSERT(ggml_is_contiguous(down_2b));
     }
     const int64_t H = down_3b->ne[1];
     const int64_t T = ids->ne[1];
@@ -7006,6 +7029,7 @@ struct ggml_tensor * ggml_odce8_moe_router(
         int32_t               top_k) {
     GGML_ASSERT(logits->type == GGML_TYPE_F32);
     GGML_ASSERT(top_k > 0 && top_k <= logits->ne[0]);
+    GGML_ASSERT(ggml_is_contiguous(logits));
     const int64_t T = logits->ne[1];
     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) 2 * top_k, T);
     result->op     = GGML_OP_ODCE8_MOE_ROUTER;
@@ -7026,8 +7050,11 @@ struct ggml_tensor * ggml_odce8_rht_inv_add_hsvd(
     GGML_ASSERT(core_a->type == GGML_TYPE_F16);
     GGML_ASSERT(hb->type == GGML_TYPE_F32);
     GGML_ASSERT(signs_i8->ne[0] == y_rot->ne[0]);
+    GGML_ASSERT(odce8_rht_dim_valid(y_rot->ne[0]));
     GGML_ASSERT(core_a->ne[1] == y_rot->ne[0]);
     GGML_ASSERT(core_a->ne[0] == hb->ne[0]);
+    GGML_ASSERT(ggml_is_contiguous(y_rot) && ggml_is_contiguous(signs_i8));
+    GGML_ASSERT(ggml_is_contiguous(core_a) && ggml_is_contiguous(hb));
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, y_rot->ne);
     result->op     = GGML_OP_ODCE8_RHT_INV_ADD_HSVD;
     result->src[0] = y_rot;

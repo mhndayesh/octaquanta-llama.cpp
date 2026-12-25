@@ -6,8 +6,11 @@
 
 void ggml_cuda_dequantize_odce8_3b_f16(const void * vx, half * y, int64_t k, cudaStream_t stream);
 void ggml_cuda_dequantize_odce8_2b_f16(const void * vx, half * y, int64_t k, cudaStream_t stream);
+void ggml_cuda_dequantize_odce8_3b_bf16(const void * vx, nv_bfloat16 * y, int64_t k, cudaStream_t stream);
+void ggml_cuda_dequantize_odce8_2b_bf16(const void * vx, nv_bfloat16 * y, int64_t k, cudaStream_t stream);
 void ggml_cuda_dequantize_odce8_3b_f32(const void * vx, float * y, int64_t k, cudaStream_t stream);
 void ggml_cuda_dequantize_odce8_2b_f32(const void * vx, float * y, int64_t k, cudaStream_t stream);
+void ggml_cuda_odce8_invalidate_range(int device, const void * base, size_t size);
 
 void ggml_cuda_op_odce8_mul_mat_vec(
         ggml_backend_cuda_context & ctx,

@@ -1919,37 +1919,39 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
+    ggml_tensor * res = nullptr;
     if (w->type == GGML_TYPE_ODCE8_3B || w->type == GGML_TYPE_ODCE8_2B) {
         auto it_in  = model.odce8_rht_signs.find(w->ne[0]);
         auto it_out = model.odce8_rht_signs.find(w->ne[1]);
         GGML_ASSERT(it_in != model.odce8_rht_signs.end() && it_out != model.odce8_rht_signs.end());
-        ggml_tensor * cur_rot = ggml_odce8_rht(ctx0, cur, it_in->second, 0);
+        ggml_tensor * cur_c   = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+        ggml_tensor * cur_rot = ggml_odce8_rht(ctx0, cur_c, it_in->second, 0);
         ggml_tensor * y_rot   = ggml_mul_mat(ctx0, w, cur_rot);
         auto it_h = model.odce8_hsvd.find(w);
         if (it_h != model.odce8_hsvd.end() &&
             it_h->second.first->type == GGML_TYPE_F16 &&
             it_h->second.first->ne[0] <= 256) {
-            ggml_tensor * hb = ggml_mul_mat(ctx0, it_h->second.second, cur);
-            return ggml_odce8_rht_inv_add_hsvd(ctx0, y_rot, it_out->second, it_h->second.first, hb);
+            ggml_tensor * hb = ggml_mul_mat(ctx0, it_h->second.second, cur_c);
+            res = ggml_odce8_rht_inv_add_hsvd(ctx0, y_rot, it_out->second, it_h->second.first, hb);
+        } else {
+            res = ggml_odce8_rht(ctx0, y_rot, it_out->second, 1);
+            if (it_h != model.odce8_hsvd.end()) {
+                ggml_tensor * hb = ggml_mul_mat(ctx0, it_h->second.second, cur_c);
+                ggml_tensor * ha = ggml_mul_mat(ctx0, it_h->second.first, hb);
+                res = ggml_add(ctx0, res, ha);
+            }
         }
-        ggml_tensor * res = ggml_odce8_rht(ctx0, y_rot, it_out->second, 1);
-        if (it_h != model.odce8_hsvd.end()) {
-            ggml_tensor * hb = ggml_mul_mat(ctx0, it_h->second.second, cur);
-            ggml_tensor * ha = ggml_mul_mat(ctx0, it_h->second.first, hb);
-            res = ggml_add(ctx0, res, ha);
+    } else {
+        // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+        ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+        res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+
+        if (w->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(res, GGML_PREC_BF16);
         }
-        return res;
+
+        prec_policy.apply(res, w);
     }
-
-    // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
-    ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
-
-    if (w->type == GGML_TYPE_NVFP4) {
-        ggml_prec_set_acc(res, GGML_PREC_BF16);
-    }
-
-    prec_policy.apply(res, w);
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
@@ -2484,6 +2486,41 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
 
+    const bool odce8_moe_eligible =
+        gate_exps && up_exps && down_exps &&
+        gate_exps->type == GGML_TYPE_ODCE8_3B &&
+        up_exps->type   == GGML_TYPE_ODCE8_3B &&
+        down_exps->type == GGML_TYPE_ODCE8_3B &&
+        type_op == LLM_FFN_SILU &&
+        !weight_before_ffn && !gate_exps_b && !up_exps_b && !down_exps_b && !post_exp_norm &&
+        (il < 0 || hparams.swiglu_clamp_exp[il] <= 1e-6f);
+
+    if (odce8_moe_eligible &&
+            gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX && norm_w &&
+            (w_scale == 0.0f || w_scale == 1.0f) &&
+            !exp_probs_b && !gate_inp_b && !probs_in && !selected_experts_in &&
+            hparams.n_expert_groups <= 1 && n_expert <= 256 && n_expert_used <= 8) {
+        auto it_sh = model.odce8_rht_signs.find(cur->ne[0]);
+        auto it_si = model.odce8_rht_signs.find(gate_exps->ne[1]);
+        if (it_sh != model.odce8_rht_signs.end() && it_si != model.odce8_rht_signs.end()) {
+            auto find_2b = [&](const ggml_tensor * w) -> ggml_tensor * {
+                auto it = model.odce8_exps_2b.find(w);
+                return it != model.odce8_exps_2b.end() ? it->second : nullptr;
+            };
+            ggml_tensor * logits_f = build_lora_mm(gate_inp, cur);
+            ggml_tensor * logits_c = ggml_is_contiguous(logits_f) ? logits_f : ggml_cont(ctx0, logits_f);
+            ggml_tensor * rw       = ggml_odce8_moe_router(ctx0, logits_c, (int32_t) n_expert_used);
+            ggml_tensor * cur_c    = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+            ggml_tensor * cur_rot  = ggml_odce8_rht(ctx0, cur_c, it_sh->second, 0);
+            ggml_tensor * gu_rot   = ggml_odce8_moe_gate_up(ctx0,
+                    gate_exps, up_exps, cur_rot, rw, find_2b(gate_exps), find_2b(up_exps));
+            ggml_tensor * act_rot  = ggml_odce8_rht_swiglu_rht(ctx0, gu_rot, it_si->second);
+            ggml_tensor * dn_rot   = ggml_odce8_moe_down_accum(ctx0,
+                    down_exps, act_rot, rw, rw, find_2b(down_exps));
+            return ggml_odce8_rht(ctx0, dn_rot, it_sh->second, 1);
+        }
+    }
+
     ggml_tensor * logits = nullptr;
 
     if (probs_in == nullptr) {
@@ -2637,6 +2674,29 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // host experts: compute the ids on the device, as the router ids are, because the MoE cache and the expert copy read them there
         if (down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
             selected_experts = ggml_cont(ctx0, selected_experts);
+        }
+    }
+
+    // Generic ODCE8 MoE path for architectures using custom gating (sigmoid, grouped, biased, w_scale, etc.)
+    if (odce8_moe_eligible && moe_cache == nullptr) {
+        auto it_sh = model.odce8_rht_signs.find(cur->ne[0]);
+        auto it_si = model.odce8_rht_signs.find(gate_exps->ne[1]);
+        if (it_sh != model.odce8_rht_signs.end() && it_si != model.odce8_rht_signs.end()) {
+            auto find_2b = [&](const ggml_tensor * w) -> ggml_tensor * {
+                auto it = model.odce8_exps_2b.find(w);
+                return it != model.odce8_exps_2b.end() ? it->second : nullptr;
+            };
+            ggml_tensor * cur_c    = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+            ggml_tensor * ids_c    = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+            ggml_tensor * wts_2d   = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+            ggml_tensor * wts_c    = ggml_is_contiguous(wts_2d) ? wts_2d : ggml_cont(ctx0, wts_2d);
+            ggml_tensor * cur_rot  = ggml_odce8_rht(ctx0, cur_c, it_sh->second, 0);
+            ggml_tensor * gu_rot   = ggml_odce8_moe_gate_up(ctx0,
+                    gate_exps, up_exps, cur_rot, ids_c, find_2b(gate_exps), find_2b(up_exps));
+            ggml_tensor * act_rot  = ggml_odce8_rht_swiglu_rht(ctx0, gu_rot, it_si->second);
+            ggml_tensor * dn_rot   = ggml_odce8_moe_down_accum(ctx0,
+                    down_exps, act_rot, ids_c, wts_c, find_2b(down_exps));
+            return ggml_odce8_rht(ctx0, dn_rot, it_sh->second, 1);
         }
     }
 

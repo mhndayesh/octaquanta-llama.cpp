@@ -96,6 +96,8 @@ struct Odce8I8CacheEntry {
     ggml_half * ds = nullptr;
     int         n_cached = 0;   // number of cached experts (1 for 2D dense)
     size_t      sig_elems = 0;  // M * K * n_hot
+    size_t      src_bytes = 0;  // byte span of source weight tensor in device memory
+    size_t      bytes_used = 0; // total device bytes allocated for qs + ds
 };
 
 static std::unordered_map<const void *, Odce8I8CacheEntry> g_odce8_i8_cache[GGML_CUDA_MAX_DEVICES];
@@ -104,15 +106,60 @@ static size_t g_odce8_cache_budget[GGML_CUDA_MAX_DEVICES] = {0};
 static bool   g_odce8_cache_init[GGML_CUDA_MAX_DEVICES]   = {false};
 static std::mutex g_odce8_cache_mtx;
 
+void ggml_cuda_odce8_invalidate_range(int device, const void * base, size_t size) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || base == nullptr || size == 0) {
+        return;
+    }
+    const uintptr_t r0 = (uintptr_t) base;
+    const uintptr_t r1 = (r0 + size >= r0) ? (r0 + size) : UINTPTR_MAX;
+    std::lock_guard<std::mutex> lock(g_odce8_cache_mtx);
+    auto & map = g_odce8_i8_cache[device];
+    if (map.empty()) {
+        return;
+    }
+    bool freed_any = false;
+    int prev_dev = -1;
+    for (auto it = map.begin(); it != map.end(); ) {
+        const uintptr_t e0 = (uintptr_t) it->first;
+        const size_t elen = it->second.src_bytes ? it->second.src_bytes : 1;
+        const uintptr_t e1 = (e0 + elen >= e0) ? (e0 + elen) : UINTPTR_MAX;
+        if (e0 < r1 && r0 < e1) {
+            if (it->second.qs != nullptr || it->second.ds != nullptr) {
+                if (!freed_any) {
+                    (void) cudaGetDevice(&prev_dev);
+                    (void) cudaSetDevice(device);
+                    freed_any = true;
+                }
+                if (it->second.qs != nullptr) (void) cudaFree(it->second.qs);
+                if (it->second.ds != nullptr) (void) cudaFree(it->second.ds);
+            }
+            if (g_odce8_cache_used[device] >= it->second.bytes_used) {
+                g_odce8_cache_used[device] -= it->second.bytes_used;
+            } else {
+                g_odce8_cache_used[device] = 0;
+            }
+            it = map.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (freed_any && prev_dev >= 0 && prev_dev != device) {
+        (void) cudaSetDevice(prev_dev);
+    }
+    if (map.empty()) {
+        g_odce8_cache_used[device] = 0;
+        g_odce8_cache_init[device] = false;
+    }
+}
+
 static inline int odce8_hot_cache_mode() {
     // 0 = all (dense + moe), 1 = dense only, 2 = moe only
-    static int mode = -1;
-    if (mode < 0) {
+    static const int mode = []() {
         const char * env = std::getenv("ODCE8_HOT_CACHE_MODE");
-        if (env && std::strcmp(env, "dense") == 0) mode = 1;
-        else if (env && std::strcmp(env, "moe") == 0) mode = 2;
-        else mode = 0;
-    }
+        if (env && std::strcmp(env, "dense") == 0) return 1;
+        if (env && std::strcmp(env, "moe") == 0) return 2;
+        return 0;
+    }();
     return mode;
 }
 
@@ -231,10 +278,18 @@ static inline const Odce8I8CacheEntry * odce8_get_or_build_i8_cache(
         return (it->second.n_cached > 0 && it->second.sig_elems == sig) ? &it->second : nullptr;
     }
 
+    const size_t src_bytes = ggml_nbytes(t);
+    auto record_skip = [&]() {
+        Odce8I8CacheEntry skip;
+        skip.sig_elems = sig;
+        skip.src_bytes = src_bytes;
+        g_odce8_i8_cache[dev][t->data] = skip;
+    };
+
     const size_t budget = g_odce8_cache_budget[dev];
     const size_t used   = g_odce8_cache_used[dev];
     if (used >= budget) {
-        g_odce8_i8_cache[dev][t->data] = Odce8I8CacheEntry{};
+        record_skip();
         return nullptr;
     }
     const size_t rem = budget - used;
@@ -255,7 +310,7 @@ static inline const Odce8I8CacheEntry * odce8_get_or_build_i8_cache(
     n_to_cache = std::min(n_to_cache, fit_exp);
 
     if (n_to_cache <= 0) {
-        g_odce8_i8_cache[dev][t->data] = Odce8I8CacheEntry{};
+        record_skip();
         return nullptr;
     }
 
@@ -264,12 +319,12 @@ static inline const Odce8I8CacheEntry * odce8_get_or_build_i8_cache(
     int8_t * d_qs = nullptr;
     ggml_half * d_ds = nullptr;
     if (cudaMalloc(&d_qs, qs_bytes) != cudaSuccess) {
-        g_odce8_i8_cache[dev][t->data] = Odce8I8CacheEntry{};
+        record_skip();
         return nullptr;
     }
     if (cudaMalloc(&d_ds, ds_bytes) != cudaSuccess) {
         (void) cudaFree(d_qs);
-        g_odce8_i8_cache[dev][t->data] = Odce8I8CacheEntry{};
+        record_skip();
         return nullptr;
     }
 
@@ -282,12 +337,14 @@ static inline const Odce8I8CacheEntry * odce8_get_or_build_i8_cache(
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
 
     Odce8I8CacheEntry entry;
-    entry.qs        = d_qs;
-    entry.ds        = d_ds;
-    entry.n_cached  = n_to_cache;
-    entry.sig_elems = sig;
+    entry.qs         = d_qs;
+    entry.ds         = d_ds;
+    entry.n_cached   = n_to_cache;
+    entry.sig_elems  = sig;
+    entry.src_bytes  = src_bytes;
+    entry.bytes_used = qs_bytes + ds_bytes;
     auto ins = g_odce8_i8_cache[dev].emplace(t->data, entry);
-    g_odce8_cache_used[dev] += qs_bytes + ds_bytes;
+    g_odce8_cache_used[dev] += entry.bytes_used;
     return &ins.first->second;
 }
 
@@ -559,6 +616,8 @@ template <>
 __device__ __forceinline__ float odce8_cast<float>(float v) { return v; }
 template <>
 __device__ __forceinline__ half odce8_cast<half>(float v) { return __float2half(v); }
+template <>
+__device__ __forceinline__ nv_bfloat16 odce8_cast<nv_bfloat16>(float v) { return __float2bfloat16(v); }
 
 template <typename dst_t>
 static __global__ void k_dequant_odce8_3b(const block_odce8_3b * __restrict__ x, dst_t * __restrict__ y, int64_t n_blocks) {
@@ -603,6 +662,16 @@ void ggml_cuda_dequantize_odce8_2b_f16(const void * vx, half * y, int64_t k, cud
     const int64_t nb = k / QK_ODCE8;
     const int64_t n_e8 = nb * 64;
     k_dequant_odce8_2b<half><<<(n_e8 + 255) / 256, 256, 0, stream>>>((const block_odce8_2b *) vx, y, nb);
+}
+void ggml_cuda_dequantize_odce8_3b_bf16(const void * vx, nv_bfloat16 * y, int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_ODCE8;
+    const int64_t n_e8 = nb * 64;
+    k_dequant_odce8_3b<nv_bfloat16><<<(n_e8 + 255) / 256, 256, 0, stream>>>((const block_odce8_3b *) vx, y, nb);
+}
+void ggml_cuda_dequantize_odce8_2b_bf16(const void * vx, nv_bfloat16 * y, int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_ODCE8;
+    const int64_t n_e8 = nb * 64;
+    k_dequant_odce8_2b<nv_bfloat16><<<(n_e8 + 255) / 256, 256, 0, stream>>>((const block_odce8_2b *) vx, y, nb);
 }
 void ggml_cuda_dequantize_odce8_3b_f32(const void * vx, float * y, int64_t k, cudaStream_t stream) {
     const int64_t nb = k / QK_ODCE8;
@@ -1545,19 +1614,23 @@ void ggml_cuda_op_odce8_moe_router(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int K        = ggml_get_op_params_i32(dst, 0);
     GGML_ASSERT(n_expert <= 256 && K <= 8);
 
-    static float min_weight = -1.0f;
-    static int   min_k      = 1;
-    if (min_weight < 0.0f) {
+    struct odce8_router_cfg {
+        float min_weight;
+        int   min_k;
+    };
+    static const odce8_router_cfg cfg = []() {
         const char * mw = std::getenv("ODCE8_MOE_MIN_WEIGHT");
-        min_weight = mw ? std::strtof(mw, nullptr) : 0.0f;
         const char * mk = std::getenv("ODCE8_MOE_MIN_K");
-        min_k = mk ? std::atoi(mk) : 1;
-    }
-    const int eff_min_k = (min_k < 1) ? 1 : ((min_k > K) ? K : min_k);
+        return odce8_router_cfg {
+            mw ? std::strtof(mw, nullptr) : 0.0f,
+            mk ? std::atoi(mk) : 1,
+        };
+    }();
+    const int eff_min_k = (cfg.min_k < 1) ? 1 : ((cfg.min_k > K) ? K : cfg.min_k);
 
     k_odce8_moe_router<<<(T + 3) / 4, 128, 0, ctx.stream()>>>(
         (const float *) logits->data, (float *) dst->data,
-        n_expert, K, T, min_weight, eff_min_k);
+        n_expert, K, T, cfg.min_weight, eff_min_k);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1702,12 +1775,11 @@ static __device__ __forceinline__ odce8_halfx8_t odce8_load_f32_to_half8(const f
 // =========================================================================
 
 static inline bool odce8_use_wmma_i8() {
-    static int enabled = -1;
-    if (enabled < 0) {
+    static const bool enabled = []() {
         const char * env = std::getenv("ODCE8_WMMA_I8");
-        enabled = (env == nullptr || env[0] != '0') ? 1 : 0;
-    }
-    return enabled != 0;
+        return (env == nullptr || env[0] != '0');
+    }();
+    return enabled;
 }
 
 // Grid: (n_blk, n_rows), Block: (128) -> 1 block per 512-element QK_ODCE8 block

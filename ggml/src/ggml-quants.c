@@ -2600,6 +2600,13 @@ size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
 
 // ====================== ODC-E8 Voronoi Lattice (de)-quantization ======================
 
+static const int8_t g_odce8_engram_rht_ones[128] = {
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+};
+
 static int8_t g_odce8_engram_rht_signs[128] = {
     1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
     1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
@@ -2607,9 +2614,36 @@ static int8_t g_odce8_engram_rht_signs[128] = {
     1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
 };
 
+static int32_t g_odce8_engram_rht_users = 0;
+
 void ggml_odce8_set_engram_rht_signs(const int8_t signs[128]) {
     if (signs) {
         memcpy(g_odce8_engram_rht_signs, signs, 128);
+    } else {
+        memcpy(g_odce8_engram_rht_signs, g_odce8_engram_rht_ones, 128);
+    }
+}
+
+bool ggml_odce8_acquire_engram_rht_signs(const int8_t signs[128]) {
+    const int8_t * target = signs ? signs : g_odce8_engram_rht_ones;
+    if (g_odce8_engram_rht_users == 0) {
+        memcpy(g_odce8_engram_rht_signs, target, 128);
+        g_odce8_engram_rht_users = 1;
+        return true;
+    }
+    if (memcmp(g_odce8_engram_rht_signs, target, 128) == 0) {
+        g_odce8_engram_rht_users++;
+        return true;
+    }
+    return false;
+}
+
+void ggml_odce8_release_engram_rht_signs(void) {
+    if (g_odce8_engram_rht_users > 0) {
+        g_odce8_engram_rht_users--;
+        if (g_odce8_engram_rht_users == 0) {
+            memcpy(g_odce8_engram_rht_signs, g_odce8_engram_rht_ones, 128);
+        }
     }
 }
 

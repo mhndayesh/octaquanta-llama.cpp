@@ -1013,6 +1013,8 @@ struct llama_model {
     // ODC-E8 metadata tensors
     std::unordered_map<int64_t, struct ggml_tensor *> odce8_rht_signs;
     std::unordered_map<const struct ggml_tensor *, std::pair<struct ggml_tensor *, struct ggml_tensor *>> odce8_hsvd;
+    std::unordered_map<const struct ggml_tensor *, struct ggml_tensor *> odce8_exps_2b;
+    bool odce8_acquired_engram_signs = false;
     struct ggml_tensor * add_odce8_rht_signs(const std::string & name, const int8_t * sdata, int64_t d);
 
     // list of devices used in this model
@@ -1196,6 +1198,9 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+
+    // helper: load optional odce8.rht_signs.<dim> and acquire odce8.engram_rht_signs for any architecture
+    void load_tensors_odce8(llama_model_loader & ml);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
