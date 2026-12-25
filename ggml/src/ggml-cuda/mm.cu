@@ -503,6 +503,21 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
+    // Specialized Qwen4 Hyper-Connection Q8_0 GEMVs (8192x260 & 256x8192, T == 1)
+    if (src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        if (src0->ne[1] <= 512 && src0->ne[0] >= 4096 && (src0->ne[0] % 128) == 0) {
+            ggml_cuda_op_odce8_q8_0_gemv_thin_m(ctx, src0, src1, dst);
+            return false;
+        }
+        if (src0->ne[0] == 256 && src0->ne[1] >= 1024) {
+            ggml_cuda_op_odce8_q8_0_gemv_thin_k(ctx, src0, src1, dst);
+            return false;
+        }
+    }
+
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
     }

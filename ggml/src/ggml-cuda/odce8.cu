@@ -454,6 +454,23 @@ void ggml_cuda_op_odce8_mul_mat_vec(
 // Kernel 3: Matrix-Free Kronecker Hadamard Transform (RHT)
 // =========================================================================
 
+static __device__ __forceinline__ float odce8_shfl_xor(float v, int mask) {
+#if defined(GGML_USE_HIP)
+    return __shfl_xor(v, mask, 32);
+#else
+    return __shfl_xor_sync(0xFFFFFFFFU, v, mask, 32);
+#endif
+}
+
+static __device__ __forceinline__ float odce8_warp_fwht32(float v, int lane) {
+    #pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+        const float o = odce8_shfl_xor(v, s);
+        v = (lane & s) ? (o - v) : (v + o);
+    }
+    return v;
+}
+
 static __global__ void k_odce8_rht(
         const float * __restrict__ x,
         const int8_t * __restrict__ signs,
@@ -461,39 +478,53 @@ static __global__ void k_odce8_rht(
         int dim, int m, int p2, int inv) {
     extern __shared__ float sh[];
     const int tid = threadIdx.x;
+    const int lane = tid & 31;
     const int64_t row = blockIdx.x;
     const float * xb = x + row * dim;
     float * ob = out + row * dim;
     const float inv_sqrt_p2 = rsqrtf((float) p2);
 
-    if (inv == 0) {
-        for (int i = tid; i < dim; i += blockDim.x) {
-            sh[i] = xb[i] * (float) signs[i];
-        }
-    } else {
-        for (int i = tid; i < dim; i += blockDim.x) {
-            sh[i] = xb[i];
-        }
-    }
-    __syncthreads();
+    int step_start = 1;
+    int step_shift = 0;
 
-    if (inv != 0 && m == 3) {
-        const float c00 = 0.5773502691896258f;
-        const float c10 = 0.7071067811865475f;
-        const float c20 = 0.4082482904638630f;
-        const float c21 = -0.8164965809277260f;
-        for (int j = tid; j < p2; j += blockDim.x) {
-            float y0 = sh[j], y1 = sh[p2 + j], y2 = sh[2 * p2 + j];
-            sh[j]          = c00 * y0 + c10 * y1 + c20 * y2;
-            sh[p2 + j]     = c00 * y0            + c21 * y2;
-            sh[2 * p2 + j] = c00 * y0 - c10 * y1 + c20 * y2;
+    if (m == 1 && (p2 & 31) == 0) {
+        // 5-stage warp-register FWHT (eliminates 5 __syncthreads barriers!)
+        for (int i = tid; i < p2; i += blockDim.x) {
+            float v = (inv == 0) ? (xb[i] * (float) signs[i]) : xb[i];
+            sh[i] = odce8_warp_fwht32(v, lane);
+        }
+        step_start = 32;
+        step_shift = 5;
+        __syncthreads();
+    } else {
+        if (inv == 0) {
+            for (int i = tid; i < dim; i += blockDim.x) {
+                sh[i] = xb[i] * (float) signs[i];
+            }
+        } else {
+            for (int i = tid; i < dim; i += blockDim.x) {
+                sh[i] = xb[i];
+            }
         }
         __syncthreads();
+
+        if (inv != 0 && m == 3) {
+            const float c00 = 0.5773502691896258f;
+            const float c10 = 0.7071067811865475f;
+            const float c20 = 0.4082482904638630f;
+            const float c21 = -0.8164965809277260f;
+            for (int j = tid; j < p2; j += blockDim.x) {
+                float y0 = sh[j], y1 = sh[p2 + j], y2 = sh[2 * p2 + j];
+                sh[j]          = c00 * y0 + c10 * y1 + c20 * y2;
+                sh[p2 + j]     = c00 * y0            + c21 * y2;
+                sh[2 * p2 + j] = c00 * y0 - c10 * y1 + c20 * y2;
+            }
+            __syncthreads();
+        }
     }
 
     const int half_p2 = p2 >> 1;
-    int step_shift = 0;
-    for (int step = 1; step < p2; step <<= 1, ++step_shift) {
+    for (int step = step_start; step < p2; step <<= 1, ++step_shift) {
         const int mask = step - 1;
         for (int pair_idx = tid; pair_idx < half_p2; pair_idx += blockDim.x) {
             int i0 = ((pair_idx >> step_shift) << (step_shift + 1)) | (pair_idx & mask);
@@ -559,21 +590,33 @@ static __global__ void k_odce8_rht_swiglu_rht(
     float * sh_g = smem;
     float * sh_u = smem + I;
     const int tid = threadIdx.x;
+    const int lane = tid & 31;
     const int64_t idx = blockIdx.x;
     const float * gb = gu_rot + idx * I;
     const float * ub = gu_rot + (KT + idx) * I;
     const float inv_sqrt_I = rsqrtf((float) I);
 
-    for (int i = tid; i < I; i += 256) {
-        sh_g[i] = gb[i];
-        sh_u[i] = ub[i];
+    const bool use_warp32 = ((I & 31) == 0);
+    int step_start = use_warp32 ? 32 : 1;
+    int shift0     = use_warp32 ? 5  : 0;
+
+    if (use_warp32) {
+        for (int i = tid; i < I; i += 256) {
+            sh_g[i] = odce8_warp_fwht32(gb[i], lane);
+            sh_u[i] = odce8_warp_fwht32(ub[i], lane);
+        }
+    } else {
+        for (int i = tid; i < I; i += 256) {
+            sh_g[i] = gb[i];
+            sh_u[i] = ub[i];
+        }
     }
     __syncthreads();
 
     // RHT_inv (FWHT along I, power of 2)
     const int half_I = I >> 1;
-    int shift = 0;
-    for (int step = 1; step < I; step <<= 1, ++shift) {
+    int shift = shift0;
+    for (int step = step_start; step < I; step <<= 1, ++shift) {
         const int mask = step - 1;
         for (int p = tid; p < half_I; p += 256) {
             int i0 = ((p >> shift) << (shift + 1)) | (p & mask);
@@ -588,19 +631,29 @@ static __global__ void k_odce8_rht_swiglu_rht(
         __syncthreads();
     }
 
-    // silu(g_inv) * u_inv * sign_i (since sign_i * sign_i = 1, wait: g = FWHT*inv*s, u = FWHT*inv*s, then RHT_fwd applies s again!)
-    for (int i = tid; i < I; i += 256) {
-        float s = (float) signs[i];
-        float g = sh_g[i] * inv_sqrt_I * s;
-        float u = sh_u[i] * inv_sqrt_I * s;
-        float a = (g / (1.0f + expf(-g))) * u;
-        sh_g[i] = a * s;
+    // silu(g_inv) * u_inv * sign_i -> optional warp32 FWHT for RHT_fwd
+    if (use_warp32) {
+        for (int i = tid; i < I; i += 256) {
+            float s = (float) signs[i];
+            float g = sh_g[i] * inv_sqrt_I * s;
+            float u = sh_u[i] * inv_sqrt_I * s;
+            float a = (g / (1.0f + expf(-g))) * u;
+            sh_g[i] = odce8_warp_fwht32(a * s, lane);
+        }
+    } else {
+        for (int i = tid; i < I; i += 256) {
+            float s = (float) signs[i];
+            float g = sh_g[i] * inv_sqrt_I * s;
+            float u = sh_u[i] * inv_sqrt_I * s;
+            float a = (g / (1.0f + expf(-g))) * u;
+            sh_g[i] = a * s;
+        }
     }
     __syncthreads();
 
     // RHT_fwd (FWHT along I)
-    shift = 0;
-    for (int step = 1; step < I; step <<= 1, ++shift) {
+    shift = shift0;
+    for (int step = step_start; step < I; step <<= 1, ++shift) {
         const int mask = step - 1;
         for (int p = tid; p < half_I; p += 256) {
             int i0 = ((p >> shift) << (shift + 1)) | (p & mask);
@@ -696,42 +749,98 @@ static __global__ void __launch_bounds__(128) k_odce8_moe_gate_up_decode(
     }
 }
 
-// Helpers for Regime 2 prefill scatter/gather
-static __global__ void k_gather_f32_to_f16(
-        const float * __restrict__ src,
-        const int32_t * __restrict__ t_idx,
-        half * __restrict__ dst,
-        int dim, int cnt) {
-    int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (int64_t) cnt * dim) return;
-    int r = (int) (i / dim);
-    int c = (int) (i - (int64_t) r * dim);
-    dst[i] = __float2half(src[(size_t) t_idx[r] * dim + c]);
+// =========================================================================
+// Kernel 2c: Specialized Qwen4 Hyper-Connection Q8_0 GEMVs (T == 1)
+// =========================================================================
+
+static __device__ __forceinline__ float odce8_q8_0_block_dot(
+        const block_q8_0 * blk, const float4 * x4) {
+    const float d = __half2float(blk->d);
+    const int16_t * qs16 = (const int16_t *) blk->qs;
+    float s = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float4 xv = x4[i];
+        const int16_t p0 = qs16[i * 2 + 0];
+        const int16_t p1 = qs16[i * 2 + 1];
+        s += (float) (int8_t) (p0 & 0xFF) * xv.x
+           + (float) (int8_t) (p0 >> 8)   * xv.y
+           + (float) (int8_t) (p1 & 0xFF) * xv.z
+           + (float) (int8_t) (p1 >> 8)   * xv.w;
+    }
+    return s * d;
 }
 
-static __global__ void k_scatter_f32(
-        const float * __restrict__ src,
-        const int32_t * __restrict__ slot_idx,
-        float * __restrict__ dst,
-        int dim, int cnt) {
-    int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (int64_t) cnt * dim) return;
-    int r = (int) (i / dim);
-    int c = (int) (i - (int64_t) r * dim);
-    dst[(size_t) slot_idx[r] * dim + c] = src[i];
+// Targets 8192x260 (hc_down_inject): 4 warps/row, 1 row/block
+static __global__ void __launch_bounds__(128) k_q8_0_gemv_thin_m(
+        const block_q8_0 * __restrict__ w,
+        const float      * __restrict__ x,
+        float            * __restrict__ dst,
+        int M, int n_blk) {
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const block_q8_0 * wrow = w + (size_t) row * n_blk;
+    const float4 * x4 = (const float4 *) x;
+    float acc = 0.0f;
+    for (int b = tid; b < n_blk; b += 128) {
+        acc += odce8_q8_0_block_dot(wrow + b, x4 + b * 8);
+    }
+    acc = odce8_warp_sum(acc);
+    __shared__ float ws[4];
+    if (lane == 0) ws[warp_id] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        dst[row] = ws[0] + ws[1] + ws[2] + ws[3];
+    }
 }
 
-static __global__ void k_scatter_add_w_f32(
-        const float * __restrict__ src,
-        const int32_t * __restrict__ t_idx,
-        const float * __restrict__ w_idx,
-        float * __restrict__ dst,
-        int dim, int cnt) {
-    int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (int64_t) cnt * dim) return;
-    int r = (int) (i / dim);
-    int c = (int) (i - (int64_t) r * dim);
-    atomicAdd(&dst[(size_t) t_idx[r] * dim + c], src[i] * w_idx[r]);
+// Targets 256x8192 (hc_up): K==256 -> 8 Q8_0 blocks/row, 1 block/lane -> 4 rows/warp, 16 rows/block
+static __global__ void __launch_bounds__(128) k_q8_0_gemv_thin_k(
+        const block_q8_0 * __restrict__ w,
+        const float      * __restrict__ x,
+        float            * __restrict__ dst,
+        int M) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int sub_row = lane >> 3;   // 0..3
+    const int blk_idx = lane & 7;    // 0..7
+    const int row     = blockIdx.x * 16 + warp_id * 4 + sub_row;
+    if (row >= M) return;
+
+    const block_q8_0 * blk = w + (size_t) row * 8 + blk_idx;
+    const float4 * x4 = (const float4 *) x + blk_idx * 8;
+    float v = odce8_q8_0_block_dot(blk, x4);
+    v += odce8_shfl_xor(v, 4);
+    v += odce8_shfl_xor(v, 2);
+    v += odce8_shfl_xor(v, 1);
+    if (blk_idx == 0) dst[row] = v;
+}
+
+void ggml_cuda_op_odce8_q8_0_gemv_thin_m(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        ggml_tensor * dst) {
+    const int K = (int) src0->ne[0];
+    const int M = (int) src0->ne[1];
+    k_q8_0_gemv_thin_m<<<M, 128, 0, ctx.stream()>>>(
+        (const block_q8_0 *) src0->data, (const float *) src1->data, (float *) dst->data, M, K / QK8_0);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_op_odce8_q8_0_gemv_thin_k(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        ggml_tensor * dst) {
+    const int M = (int) src0->ne[1];
+    k_q8_0_gemv_thin_k<<<(M + 15) / 16, 128, 0, ctx.stream()>>>(
+        (const block_q8_0 *) src0->data, (const float *) src1->data, (float *) dst->data, M);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // =========================================================================
