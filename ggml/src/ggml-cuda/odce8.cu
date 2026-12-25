@@ -5000,7 +5000,7 @@ static __global__ void __launch_bounds__(128) k_odce8_q8_0_to_q4g64(
     }
 }
 
-template <int WPR>
+template <int WPR, int NT>
 static __global__ void __launch_bounds__(128) k_odce8_q4g64_dp4a_rb4(
         const uint32_t * __restrict__ q4,
         const half     * __restrict__ sc,
@@ -5008,7 +5008,7 @@ static __global__ void __launch_bounds__(128) k_odce8_q4g64_dp4a_rb4(
         const int8_t   * __restrict__ x_q,
         const float    * __restrict__ x_sc,
         float          * __restrict__ out,
-        int out_stride, int row_offset, int nv) {
+        int out_stride, int row_offset) {
     constexpr int RB = 4, RPB = 4 / WPR;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -5019,69 +5019,88 @@ static __global__ void __launch_bounds__(128) k_odce8_q4g64_dp4a_rb4(
     const int n_grp = K >> 6;
     const int g = lane >> 3;
     const int idx0 = lane * 8;
-    const int tok = blockIdx.y;
-    if (tok >= nv) return;
 
-    float acc[RB] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[RB][NT];
+    #pragma unroll
+    for (int r = 0; r < RB; ++r)
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
+
     if (row0 < rows) {
-        const int8_t * xqt = x_q + (size_t) tok * K;
-        const float  * xst = x_sc + (size_t) tok * n_grp;
         #pragma unroll 2
         for (int sb = part; sb < nsb; sb += WPR) {
-            const int2 xq = *reinterpret_cast<const int2 *>(xqt + sb * 256 + idx0);
-            const float xs = xst[sb * 4 + g];
+            uint32_t pk[RB];
+            float eff[RB];
             #pragma unroll
             for (int r = 0; r < RB; ++r) {
                 const int rr = min(row0 + r, rows - 1);
-                const float eff = __half2float(sc[(size_t) rr * n_grp + (size_t) (sb * 4 + g)]);
-                const uint32_t pk = q4[(size_t) rr * (K >> 3) + (size_t) (sb * 32 + lane)];
-                const uint32_t w0 = ((pk & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
-                const uint32_t w1 = (((pk >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
-                int isum = odce8_dp4a((int) w0, xq.x, 0);
-                isum = odce8_dp4a((int) w1, xq.y, isum);
-                acc[r] = fmaf(eff * xs, (float) isum, acc[r]);
+                eff[r] = __half2float(sc[(size_t) rr * n_grp + (size_t) (sb * 4 + g)]);
+                pk[r] = q4[(size_t) rr * (K >> 3) + (size_t) (sb * 32 + lane)];
+            }
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const int2 xq = *reinterpret_cast<const int2 *>(x_q + (size_t) t * K + sb * 256 + idx0);
+                const float xs = x_sc[(size_t) t * n_grp + sb * 4 + g];
+                #pragma unroll
+                for (int r = 0; r < RB; ++r) {
+                    const uint32_t w0 = ((pk[r] & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
+                    const uint32_t w1 = (((pk[r] >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
+                    int isum = odce8_dp4a((int) w0, xq.x, 0);
+                    isum = odce8_dp4a((int) w1, xq.y, isum);
+                    acc[r][t] = fmaf(eff[r] * xs, (float) isum, acc[r][t]);
+                }
             }
         }
     }
     #pragma unroll
-    for (int r = 0; r < RB; ++r) acc[r] = odce8_warp_sum(acc[r]);
+    for (int r = 0; r < RB; ++r)
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = odce8_warp_sum(acc[r][t]);
 
     if constexpr (WPR == 1) {
         if (lane == 0) {
             #pragma unroll
             for (int r = 0; r < RB; ++r) {
-                if (row0 + r < rows) out[(size_t) tok * out_stride + row_offset + row0 + r] = acc[r];
+                if (row0 + r < rows) {
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t) out[(size_t) t * out_stride + row_offset + row0 + r] = acc[r][t];
+                }
             }
         }
     } else {
-        __shared__ float ps[4][RB];
+        __shared__ float ps[4][RB][NT];
         if (lane == 0) {
             #pragma unroll
-            for (int r = 0; r < RB; ++r) ps[warp][r] = acc[r];
+            for (int r = 0; r < RB; ++r)
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) ps[warp][r][t] = acc[r][t];
         }
         __syncthreads();
         if (lane == 0 && part == 0 && row0 < rows) {
             #pragma unroll
             for (int r = 0; r < RB; ++r) {
                 if (row0 + r < rows) {
-                    float v = ps[warp][r];
                     #pragma unroll
-                    for (int p = 1; p < WPR; ++p) v += ps[warp + p][r];
-                    out[(size_t) tok * out_stride + row_offset + row0 + r] = v;
+                    for (int t = 0; t < NT; ++t) {
+                        float v = ps[warp][r][t];
+                        #pragma unroll
+                        for (int p = 1; p < WPR; ++p) v += ps[warp + p][r][t];
+                        out[(size_t) t * out_stride + row_offset + row0 + r] = v;
+                    }
                 }
             }
         }
     }
 }
 
-template <int WPR>
+template <int WPR, int NT>
 static __global__ void __launch_bounds__(128) k_odce8_q8_0_dp4a_rb4(
         const uint8_t * __restrict__ src_q8,
         int row_start, int rows, int K,
         const int8_t  * __restrict__ x_q,
         const float   * __restrict__ x_sc,
         float         * __restrict__ out,
-        int out_stride, int row_offset, int nv) {
+        int out_stride, int row_offset) {
     constexpr int RB = 4, RPB = 4 / WPR;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -5096,59 +5115,90 @@ static __global__ void __launch_bounds__(128) k_odce8_q8_0_dp4a_rb4(
     const int off_in_b = (lane & 3) * 8;
     const int idx0 = lane * 8;
     const size_t row_bytes = (size_t) n_blk32 * 34u;
-    const int tok = blockIdx.y;
-    if (tok >= nv) return;
 
-    float acc[RB] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[RB][NT];
+    #pragma unroll
+    for (int r = 0; r < RB; ++r)
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
+
     if (row0 < rows) {
-        const int8_t * xqt = x_q + (size_t) tok * K;
-        const float  * xst = x_sc + (size_t) tok * n_grp;
         #pragma unroll 2
         for (int sb = part; sb < nsb; sb += WPR) {
-            const int2 xq = *reinterpret_cast<const int2 *>(xqt + sb * 256 + idx0);
-            const float xs = xst[sb * 4 + g];
+            uint32_t w0[RB], w1[RB];
+            float d[RB];
             #pragma unroll
             for (int r = 0; r < RB; ++r) {
                 const int rr = min(row0 + r, rows - 1);
                 const uint8_t * blk = src_q8 + (size_t) (row_start + rr) * row_bytes + (size_t) (sb * 8 + b32_off) * 34u;
                 const uint16_t dh = *reinterpret_cast<const uint16_t *>(blk);
-                const float eff = __half2float(__ushort_as_half(dh)) * xs;
-                const uint32_t w0 = odce8_ld_u32_align2(blk + 2 + off_in_b);
-                const uint32_t w1 = odce8_ld_u32_align2(blk + 2 + off_in_b + 4);
-                int isum = odce8_dp4a((int) w0, xq.x, 0);
-                isum = odce8_dp4a((int) w1, xq.y, isum);
-                acc[r] = fmaf(eff, (float) isum, acc[r]);
+                d[r] = __half2float(__ushort_as_half(dh));
+                w0[r] = odce8_ld_u32_align2(blk + 2 + off_in_b);
+                w1[r] = odce8_ld_u32_align2(blk + 2 + off_in_b + 4);
+            }
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const int2 xq = *reinterpret_cast<const int2 *>(x_q + (size_t) t * K + sb * 256 + idx0);
+                const float xs = x_sc[(size_t) t * n_grp + sb * 4 + g];
+                #pragma unroll
+                for (int r = 0; r < RB; ++r) {
+                    int isum = odce8_dp4a((int) w0[r], xq.x, 0);
+                    isum = odce8_dp4a((int) w1[r], xq.y, isum);
+                    acc[r][t] = fmaf(d[r] * xs, (float) isum, acc[r][t]);
+                }
             }
         }
     }
     #pragma unroll
-    for (int r = 0; r < RB; ++r) acc[r] = odce8_warp_sum(acc[r]);
+    for (int r = 0; r < RB; ++r)
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = odce8_warp_sum(acc[r][t]);
 
     if constexpr (WPR == 1) {
         if (lane == 0) {
             #pragma unroll
             for (int r = 0; r < RB; ++r) {
-                if (row0 + r < rows) out[(size_t) tok * out_stride + row_offset + row0 + r] = acc[r];
+                if (row0 + r < rows) {
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t) out[(size_t) t * out_stride + row_offset + row0 + r] = acc[r][t];
+                }
             }
         }
     } else {
-        __shared__ float ps[4][RB];
+        __shared__ float ps[4][RB][NT];
         if (lane == 0) {
             #pragma unroll
-            for (int r = 0; r < RB; ++r) ps[warp][r] = acc[r];
+            for (int r = 0; r < RB; ++r)
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) ps[warp][r][t] = acc[r][t];
         }
         __syncthreads();
         if (lane == 0 && part == 0 && row0 < rows) {
             #pragma unroll
             for (int r = 0; r < RB; ++r) {
                 if (row0 + r < rows) {
-                    float v = ps[warp][r];
                     #pragma unroll
-                    for (int p = 1; p < WPR; ++p) v += ps[warp + p][r];
-                    out[(size_t) tok * out_stride + row_offset + row0 + r] = v;
+                    for (int t = 0; t < NT; ++t) {
+                        float v = ps[warp][r][t];
+                        #pragma unroll
+                        for (int p = 1; p < WPR; ++p) v += ps[warp + p][r][t];
+                        out[(size_t) t * out_stride + row_offset + row0 + r] = v;
+                    }
                 }
             }
         }
+    }
+}
+
+template <int NT>
+static inline void odce8_launch_q4g64_nt(
+        const uint32_t * q4, const half * sc, int rows, int K,
+        const int8_t * x_q, const float * x_sc,
+        float * out, int out_stride, int row_offset, cudaStream_t s) {
+    if ((K >> 8) >= 4) {
+        k_odce8_q4g64_dp4a_rb4<2, NT><<<(rows + 7) / 8, 128, 0, s>>>(q4, sc, rows, K, x_q, x_sc, out, out_stride, row_offset);
+    } else {
+        k_odce8_q4g64_dp4a_rb4<1, NT><<<(rows + 15) / 16, 128, 0, s>>>(q4, sc, rows, K, x_q, x_sc, out, out_stride, row_offset);
     }
 }
 
@@ -5156,13 +5206,32 @@ static inline void odce8_launch_q4g64_rb4(
         const uint32_t * q4, const half * sc, int rows, int K,
         const int8_t * x_q, const float * x_sc,
         float * out, int out_stride, int row_offset, int T, cudaStream_t s) {
-    if (rows <= 0) return;
+    if (rows <= 0 || T <= 0) return;
+    const int n_grp = K >> 6;
+    for (int t0 = 0; t0 < T; ) {
+        const int nt = min(4, T - t0);
+        const int8_t * xqt = x_q + (size_t) t0 * K;
+        const float  * xst = x_sc + (size_t) t0 * n_grp;
+        float        * ot  = out + (size_t) t0 * out_stride;
+        switch (nt) {
+            case 1: odce8_launch_q4g64_nt<1>(q4, sc, rows, K, xqt, xst, ot, out_stride, row_offset, s); break;
+            case 2: odce8_launch_q4g64_nt<2>(q4, sc, rows, K, xqt, xst, ot, out_stride, row_offset, s); break;
+            case 3: odce8_launch_q4g64_nt<3>(q4, sc, rows, K, xqt, xst, ot, out_stride, row_offset, s); break;
+            default: odce8_launch_q4g64_nt<4>(q4, sc, rows, K, xqt, xst, ot, out_stride, row_offset, s); break;
+        }
+        t0 += nt;
+    }
+}
+
+template <int NT>
+static inline void odce8_launch_q8_0_nt(
+        const uint8_t * src_q8, int row_start, int rows, int K,
+        const int8_t * x_q, const float * x_sc,
+        float * out, int out_stride, int row_offset, cudaStream_t s) {
     if ((K >> 8) >= 4) {
-        dim3 g((rows + 7) / 8, T, 1);
-        k_odce8_q4g64_dp4a_rb4<2><<<g, 128, 0, s>>>(q4, sc, rows, K, x_q, x_sc, out, out_stride, row_offset, T);
+        k_odce8_q8_0_dp4a_rb4<2, NT><<<(rows + 7) / 8, 128, 0, s>>>(src_q8, row_start, rows, K, x_q, x_sc, out, out_stride, row_offset);
     } else {
-        dim3 g((rows + 15) / 16, T, 1);
-        k_odce8_q4g64_dp4a_rb4<1><<<g, 128, 0, s>>>(q4, sc, rows, K, x_q, x_sc, out, out_stride, row_offset, T);
+        k_odce8_q8_0_dp4a_rb4<1, NT><<<(rows + 15) / 16, 128, 0, s>>>(src_q8, row_start, rows, K, x_q, x_sc, out, out_stride, row_offset);
     }
 }
 
@@ -5170,13 +5239,20 @@ static inline void odce8_launch_q8_0_rb4(
         const uint8_t * src_q8, int row_start, int rows, int K,
         const int8_t * x_q, const float * x_sc,
         float * out, int out_stride, int row_offset, int T, cudaStream_t s) {
-    if (rows <= 0) return;
-    if ((K >> 8) >= 4) {
-        dim3 g((rows + 7) / 8, T, 1);
-        k_odce8_q8_0_dp4a_rb4<2><<<g, 128, 0, s>>>(src_q8, row_start, rows, K, x_q, x_sc, out, out_stride, row_offset, T);
-    } else {
-        dim3 g((rows + 15) / 16, T, 1);
-        k_odce8_q8_0_dp4a_rb4<1><<<g, 128, 0, s>>>(src_q8, row_start, rows, K, x_q, x_sc, out, out_stride, row_offset, T);
+    if (rows <= 0 || T <= 0) return;
+    const int n_grp = K >> 6;
+    for (int t0 = 0; t0 < T; ) {
+        const int nt = min(4, T - t0);
+        const int8_t * xqt = x_q + (size_t) t0 * K;
+        const float  * xst = x_sc + (size_t) t0 * n_grp;
+        float        * ot  = out + (size_t) t0 * out_stride;
+        switch (nt) {
+            case 1: odce8_launch_q8_0_nt<1>(src_q8, row_start, rows, K, xqt, xst, ot, out_stride, row_offset, s); break;
+            case 2: odce8_launch_q8_0_nt<2>(src_q8, row_start, rows, K, xqt, xst, ot, out_stride, row_offset, s); break;
+            case 3: odce8_launch_q8_0_nt<3>(src_q8, row_start, rows, K, xqt, xst, ot, out_stride, row_offset, s); break;
+            default: odce8_launch_q8_0_nt<4>(src_q8, row_start, rows, K, xqt, xst, ot, out_stride, row_offset, s); break;
+        }
+        t0 += nt;
     }
 }
 
