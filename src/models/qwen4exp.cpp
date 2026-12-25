@@ -186,6 +186,13 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         case 48: type = LLM_TYPE_A3B; break;
         default: type = LLM_TYPE_UNKNOWN;
     }
+
+    // Optional ODC-E8 128-pt Engram RHT sign vector
+    const int64_t kid_es = gguf_find_key(ml.metadata, "odce8.engram_rht_signs");
+    if (kid_es >= 0 && gguf_get_arr_n(ml.metadata, kid_es) == 128) {
+        const int8_t * sdata = (const int8_t *) gguf_get_arr_data(ml.metadata, kid_es);
+        ggml_odce8_set_engram_rht_signs(sdata);
+    }
 }
 
 void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
@@ -200,6 +207,16 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     const int mtp_flags   = nf.mtp;
 
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+
+    // Optional ODC-E8 RHT sign vectors (stored as GGUF KV arrays -> tiny int8 tensors on GPU)
+    for (int64_t d : { (int64_t) 256, (int64_t) 512, (int64_t) 1024, (int64_t) 2048, (int64_t) 4096 }) {
+        const std::string key = format("odce8.rht_signs.%d", (int) d);
+        const int64_t kid = gguf_find_key(ml.metadata, key.c_str());
+        if (kid >= 0 && (int64_t) gguf_get_arr_n(ml.metadata, kid) == d) {
+            const int8_t * sdata = (const int8_t *) gguf_get_arr_data(ml.metadata, kid);
+            add_odce8_rht_signs(key, sdata, d);
+        }
+    }
 
     // there is no output_norm: the final hyper-connection mixer carries it
     // the gammas load as [n_embd, hc] so the grouped norm multiplies them without a graph reshape
@@ -282,10 +299,29 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         create_merged(LLM_TENSOR_HC_FFN_DOWN_INJECT, LLM_TENSOR_HC_FFN_DOWN, LLM_TENSOR_HC_FFN_INJECT, hc_dim, hc_lr, hc,
                 layer.hc_ffn_down_inject, layer.hc_ffn_down, layer.hc_ffn_inject);
 
+        auto load_hsvd = [&](ggml_tensor * w, llm_tensor t_enum) {
+            if (!w || (w->type != GGML_TYPE_ODCE8_3B && w->type != GGML_TYPE_ODCE8_2B)) {
+                return;
+            }
+            const auto tn_a = tn(t_enum, "odc_a", il);
+            const auto tn_b = tn(t_enum, "odc_b", il);
+            if (const auto * wa = ml.get_weight(tn_a.str().c_str())) {
+                const int64_t r = wa->tensor->ne[0];
+                ggml_tensor * ca = create_tensor(tn_a, { r, w->ne[1] }, flags | TENSOR_NOT_REQUIRED | TENSOR_NO_SCALE);
+                ggml_tensor * cb = create_tensor(tn_b, { w->ne[0], r }, flags | TENSOR_NOT_REQUIRED | TENSOR_NO_SCALE);
+                if (ca && cb) {
+                    odce8_hsvd[w] = { ca, cb };
+                }
+            }
+        };
+
         if (!hparams.is_recr(il)) {
             // full attention: wq holds [q|gate] interleaved per head
             create_tensor_qkv(layer, il, n_embd, n_embd_head_k * n_head * 2, n_embd_k_gqa, n_embd_v_gqa, flags);
+            load_hsvd(layer.wk, LLM_TENSOR_ATTN_K);
+            load_hsvd(layer.wv, LLM_TENSOR_ATTN_V);
             layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", il), { n_embd_head_k * n_head, n_embd }, flags);
+            load_hsvd(layer.wo, LLM_TENSOR_ATTN_OUT);
 
             layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { n_embd_head_k }, flags);
             layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), { n_embd_head_k }, flags);
@@ -298,6 +334,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         } else {
             create_merged(LLM_TENSOR_ATTN_QKV_GATE, LLM_TENSOR_ATTN_QKV, LLM_TENSOR_ATTN_GATE, n_embd, key_dim * 2 + value_dim, value_dim,
                     layer.wqkv_z, layer.wqkv, layer.wqkv_gate);
+            load_hsvd(layer.wqkv_gate, LLM_TENSOR_ATTN_GATE);
             layer.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "weight", il), { hparams.ssm_d_conv, conv_dim }, flags);
             layer.ssm_dt     = create_tensor(tn(LLM_TENSOR_SSM_DT,     "bias",   il), { hparams.ssm_dt_rank }, flags);
             layer.ssm_a      = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN,         il), { hparams.ssm_dt_rank }, flags);
@@ -305,11 +342,13 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
                     layer.ssm_beta_alpha_cat, layer.ssm_beta, layer.ssm_alpha);
             layer.ssm_norm   = create_tensor(tn(LLM_TENSOR_SSM_NORM,   "weight", il), { head_v_dim }, flags);
             layer.ssm_out    = create_tensor(tn(LLM_TENSOR_SSM_OUT,    "weight", il), { value_dim, n_embd }, flags);
+            load_hsvd(layer.ssm_out, LLM_TENSOR_SSM_OUT);
         }
 
         if (hparams.is_ple(il)) {
             layer.ple_key        = create_tensor(tn(LLM_TENSOR_PLE_KEY,        "weight", il), { n_embd, hc_dim }, flags);
             layer.ple_value      = create_tensor(tn(LLM_TENSOR_PLE_VALUE,      "weight", il), { n_embd, n_embd }, flags);
+            load_hsvd(layer.ple_value, LLM_TENSOR_PLE_VALUE);
             layer.ple_norm_key   = create_tensor(tn(LLM_TENSOR_PLE_NORM_KEY,   "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
             layer.ple_norm_query = create_tensor(tn(LLM_TENSOR_PLE_NORM_QUERY, "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
             layer.ple_norm_conv  = create_tensor(tn(LLM_TENSOR_PLE_NORM_CONV,  "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
@@ -324,13 +363,29 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         }
 
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        const auto tn_g2b = tn(LLM_TENSOR_FFN_GATE_EXPS, "weight_2b", il);
+        if (const auto * wg2b = ml.get_weight(tn_g2b.str().c_str())) {
+            const int64_t n_cold = wg2b->tensor->ne[2];
+            const int64_t n_hot  = n_expert - n_cold;
+            GGML_ASSERT(n_hot > 0 && n_cold > 0);
+            layer.ffn_gate_exps    = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight",    il), { n_embd, n_ff_exp, n_hot }, flags);
+            layer.ffn_up_exps      = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight",    il), { n_embd, n_ff_exp, n_hot }, flags);
+            layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight",    il), { n_ff_exp, n_embd, n_hot }, flags);
+            layer.ffn_gate_exps_2b = create_tensor(tn_g2b,                                        { n_embd, n_ff_exp, n_cold }, flags | TENSOR_NO_SCALE);
+            layer.ffn_up_exps_2b   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight_2b", il), { n_embd, n_ff_exp, n_cold }, flags | TENSOR_NO_SCALE);
+            layer.ffn_down_exps_2b = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight_2b", il), { n_ff_exp, n_embd, n_cold }, flags | TENSOR_NO_SCALE);
+        } else {
+            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+            create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        }
 
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
+        load_hsvd(layer.ffn_gate_shexp, LLM_TENSOR_FFN_GATE_SHEXP);
         layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", il), { n_embd, n_ff_shexp }, flags);
+        load_hsvd(layer.ffn_up_shexp, LLM_TENSOR_FFN_UP_SHEXP);
         layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", il), { n_ff_shexp, n_embd }, flags);
+        load_hsvd(layer.ffn_down_shexp, LLM_TENSOR_FFN_DOWN_SHEXP);
     };
 
     for (int il = 0; il < n_layer; ++il) {
@@ -760,6 +815,18 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
     ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input);
+    if (model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_3B || model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_2B) {
+        const int64_t head_v_dim  = hparams.ssm_d_state;
+        const int64_t num_k_heads = hparams.ssm_n_group;
+        const int64_t num_v_heads = hparams.ssm_dt_rank;
+        if (num_k_heads != num_v_heads) {
+            const int64_t num_v_per_k = num_v_heads / num_k_heads;
+            const int64_t n_tok = z->ne[1];
+            z = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_per_k, num_k_heads, n_tok);
+            z = ggml_cont(ctx0, ggml_permute(ctx0, z, 0, 2, 1, 3));
+            z = ggml_reshape_2d(ctx0, z, head_v_dim * num_v_heads, n_tok);
+        }
+    }
     cb(z, "z", il);
 
     return { qkv_mixed, z };
@@ -1547,6 +1614,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);
 
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
+    if (model.layers[il].ssm_out && (model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_3B || model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_2B)) {
+        if (num_k_heads != num_v_heads) {
+            const int64_t num_v_per_k = num_v_heads / num_k_heads;
+            const int64_t n_tok = final_output->ne[1];
+            final_output = ggml_reshape_4d(ctx0, final_output, head_v_dim, num_k_heads, num_v_per_k, n_tok);
+            final_output = ggml_cont(ctx0, ggml_permute(ctx0, final_output, 0, 2, 1, 3));
+            final_output = ggml_reshape_2d(ctx0, final_output, head_v_dim * num_v_heads, n_tok);
+        }
+    }
     cb(final_output, "final_output", il);
 
     cur = build_lora_mm(model.layers[il].ssm_out, final_output);
@@ -1567,8 +1643,40 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
-    ggml_tensor * moe_out =
-        build_moe_ffn(cur,
+    ggml_tensor * moe_out = nullptr;
+    ggml_tensor * shared_cur_rot = nullptr;
+    if (model.layers[il].ffn_gate_exps && model.layers[il].ffn_gate_exps->type == GGML_TYPE_ODCE8_3B) {
+        // Standard Qwen4 softmax top-K router
+        ggml_tensor * logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
+        ggml_tensor * probs  = ggml_soft_max(ctx0, logits);
+        ggml_tensor * sel    = ggml_top_k(ctx0, probs, n_expert_used);
+        ggml_tensor * w      = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs, 1, n_expert, probs->ne[1]), sel);
+        w = ggml_reshape_2d(ctx0, w, n_expert_used, probs->ne[1]);
+        ggml_tensor * w_sum = ggml_sum_rows(ctx0, w);
+        w_sum = ggml_clamp(ctx0, w_sum, 6.103515625e-5f, INFINITY);
+        w = ggml_div(ctx0, w, w_sum);
+
+        const int64_t H = cur->ne[0];
+        const int64_t I = model.layers[il].ffn_gate_exps->ne[1];
+        ggml_tensor * signs_H = model.odce8_rht_signs.at(H);
+        ggml_tensor * signs_I = model.odce8_rht_signs.at(I);
+
+        ggml_tensor * cur_rot = ggml_odce8_rht(ctx0, cur, signs_H, 0);
+        shared_cur_rot = cur_rot;
+        ggml_tensor * gu_rot  = ggml_odce8_moe_gate_up(ctx0,
+                model.layers[il].ffn_gate_exps,
+                model.layers[il].ffn_up_exps,
+                cur_rot, sel,
+                model.layers[il].ffn_gate_exps_2b,
+                model.layers[il].ffn_up_exps_2b);
+        ggml_tensor * act_rot = ggml_odce8_rht_swiglu_rht(ctx0, gu_rot, signs_I);
+        ggml_tensor * dn_rot  = ggml_odce8_moe_down_accum(ctx0,
+                model.layers[il].ffn_down_exps,
+                act_rot, sel, w,
+                model.layers[il].ffn_down_exps_2b);
+        moe_out = ggml_odce8_rht(ctx0, dn_rot, signs_H, 1);
+    } else {
+        moe_out = build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
             model.layers[il].ffn_up_exps,
             model.layers[il].ffn_gate_exps,
@@ -1579,17 +1687,43 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
             nullptr, model.layers[il].ffn_gate_up_exps);
+    }
     cb(moe_out, "ffn_moe_out", il);
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
-            build_ffn(cur,
+        ggml_tensor * ffn_shexp = nullptr;
+        if (shared_cur_rot &&
+            model.layers[il].ffn_gate_shexp->type == GGML_TYPE_ODCE8_3B &&
+            model.layers[il].ffn_up_shexp->type == GGML_TYPE_ODCE8_3B &&
+            model.layers[il].ffn_down_shexp->type == GGML_TYPE_ODCE8_3B) {
+            // Reuse shared_cur_rot (saves 80 RHT(2048) launches/token!)
+            const int64_t H = cur->ne[0];
+            const int64_t I = model.layers[il].ffn_gate_shexp->ne[1];
+            ggml_tensor * s_H = model.odce8_rht_signs.at(H);
+            ggml_tensor * s_I = model.odce8_rht_signs.at(I);
+            auto run_hsvd_add = [&](ggml_tensor * w, ggml_tensor * y, ggml_tensor * x) {
+                auto it = model.odce8_hsvd.find(w);
+                if (it != model.odce8_hsvd.end()) {
+                    y = ggml_add(ctx0, y, ggml_mul_mat(ctx0, it->second.first, ggml_mul_mat(ctx0, it->second.second, x)));
+                }
+                return y;
+            };
+            ggml_tensor * sg = run_hsvd_add(model.layers[il].ffn_gate_shexp,
+                ggml_odce8_rht(ctx0, ggml_mul_mat(ctx0, model.layers[il].ffn_gate_shexp, shared_cur_rot), s_I, 1), cur);
+            ggml_tensor * su = run_hsvd_add(model.layers[il].ffn_up_shexp,
+                ggml_odce8_rht(ctx0, ggml_mul_mat(ctx0, model.layers[il].ffn_up_shexp, shared_cur_rot), s_I, 1), cur);
+            ggml_tensor * sa = ggml_mul(ctx0, ggml_silu(ctx0, sg), su);
+            ffn_shexp = run_hsvd_add(model.layers[il].ffn_down_shexp,
+                ggml_odce8_rht(ctx0, ggml_mul_mat(ctx0, model.layers[il].ffn_down_shexp, ggml_odce8_rht(ctx0, sa, s_I, 0)), s_H, 1), sa);
+        } else {
+            ffn_shexp = build_ffn(cur,
                 model.layers[il].ffn_up_shexp, NULL,
                 model.layers[il].ffn_gate_shexp, NULL,
                 model.layers[il].ffn_down_shexp, NULL,
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
+        }
         cb(ffn_shexp, "ffn_shexp", il);
 
         // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)

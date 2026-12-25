@@ -5,6 +5,7 @@
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "ggml.h"
+#include "ggml-quants.h"
 #include "unary-ops.h"
 #include "vec.h"
 
@@ -691,6 +692,9 @@ void ggml_compute_forward_add(
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_ODCE8_3B:
+        case GGML_TYPE_ODCE8_2B:
+        case GGML_TYPE_ODCE8_3B_128:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -1150,6 +1154,9 @@ void ggml_compute_forward_add1(
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_ODCE8_3B:
+        case GGML_TYPE_ODCE8_2B:
+        case GGML_TYPE_ODCE8_3B_128:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -1283,6 +1290,9 @@ void ggml_compute_forward_acc(
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_ODCE8_3B:
+        case GGML_TYPE_ODCE8_2B:
+        case GGML_TYPE_ODCE8_3B_128:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5047,6 +5057,9 @@ void ggml_compute_forward_out_prod(
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_ODCE8_3B:
+        case GGML_TYPE_ODCE8_2B:
+        case GGML_TYPE_ODCE8_3B_128:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5379,6 +5392,9 @@ void ggml_compute_forward_set(
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_ODCE8_3B:
+        case GGML_TYPE_ODCE8_2B:
+        case GGML_TYPE_ODCE8_3B_128:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5606,6 +5622,9 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_ODCE8_3B:
+        case GGML_TYPE_ODCE8_2B:
+        case GGML_TYPE_ODCE8_3B_128:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -6343,6 +6362,9 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_ODCE8_3B:
+        case GGML_TYPE_ODCE8_2B:
+        case GGML_TYPE_ODCE8_3B_128:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -11932,6 +11954,195 @@ void ggml_compute_forward_dsv4_hc_post(
             {
                 GGML_ABORT("fatal error");
             }
+    }
+}
+
+// =========================================================================
+// ODC-E8 CPU Reference Ops
+// =========================================================================
+
+static void odce8_rht_row_cpu(const float * src, float * dst, const int8_t * signs, int dim, int inv) {
+    int p2 = dim & -dim;
+    int m = dim / p2;
+    const float inv_sqrt_p2 = 1.0f / sqrtf((float) p2);
+    std::vector<float> buf(dim);
+    if (inv == 0) {
+        for (int i = 0; i < dim; ++i) buf[i] = src[i] * (float) signs[i];
+    } else {
+        memcpy(buf.data(), src, (size_t) dim * sizeof(float));
+        if (m == 3) {
+            const float c00 = 0.5773502691896258f;
+            const float c10 = 0.7071067811865475f;
+            const float c20 = 0.4082482904638630f;
+            const float c21 = -0.8164965809277260f;
+            for (int j = 0; j < p2; ++j) {
+                float y0 = buf[j], y1 = buf[p2 + j], y2 = buf[2 * p2 + j];
+                buf[j]          = c00 * y0 + c10 * y1 + c20 * y2;
+                buf[p2 + j]     = c00 * y0            + c21 * y2;
+                buf[2 * p2 + j] = c00 * y0 - c10 * y1 + c20 * y2;
+            }
+        }
+    }
+    for (int r = 0; r < m; ++r) {
+        float * b = buf.data() + r * p2;
+        for (int step = 1; step < p2; step <<= 1) {
+            for (int j = 0; j < p2; j += step << 1) {
+                for (int k = 0; k < step; ++k) {
+                    float a = b[j + k];
+                    float c = b[j + k + step];
+                    b[j + k] = a + c;
+                    b[j + k + step] = a - c;
+                }
+            }
+        }
+    }
+    if (inv == 0) {
+        if (m == 1) {
+            for (int j = 0; j < p2; ++j) dst[j] = buf[j] * inv_sqrt_p2;
+        } else if (m == 3) {
+            const float c00 = 0.5773502691896258f;
+            const float c10 = 0.7071067811865475f;
+            const float c20 = 0.4082482904638630f;
+            const float c21 = -0.8164965809277260f;
+            for (int j = 0; j < p2; ++j) {
+                float v0 = buf[j] * inv_sqrt_p2;
+                float v1 = buf[p2 + j] * inv_sqrt_p2;
+                float v2 = buf[2 * p2 + j] * inv_sqrt_p2;
+                dst[j]          = c00 * (v0 + v1 + v2);
+                dst[p2 + j]     = c10 * (v0 - v2);
+                dst[2 * p2 + j] = c20 * (v0 + v2) + c21 * v1;
+            }
+        }
+    } else {
+        for (int i = 0; i < dim; ++i) dst[i] = buf[i] * inv_sqrt_p2 * (float) signs[i];
+    }
+}
+
+void ggml_compute_forward_odce8_rht(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * signs_t = dst->src[1];
+    const int inv = ggml_get_op_params_i32(dst, 0);
+    const int dim = (int) x->ne[0];
+    const int64_t nrows = ggml_nelements(x) / dim;
+    const float * src = (const float *) x->data;
+    float * out = (float *) dst->data;
+    const int8_t * signs = (const int8_t *) signs_t->data;
+    for (int64_t r = params->ith; r < nrows; r += params->nth) {
+        odce8_rht_row_cpu(src + r * dim, out + r * dim, signs, dim, inv);
+    }
+}
+
+void ggml_compute_forward_odce8_rht_swiglu_rht(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * gu_rot = dst->src[0];
+    const ggml_tensor * signs_t = dst->src[1];
+    const int I = (int) gu_rot->ne[0];
+    const int64_t K = gu_rot->ne[1];
+    const int64_t T = gu_rot->ne[2];
+    const int64_t KT = K * T;
+    const float * g_base = (const float *) gu_rot->data;
+    const float * u_base = g_base + KT * I;
+    float * out = (float *) dst->data;
+    const int8_t * signs = (const int8_t *) signs_t->data;
+    std::vector<float> g(I), u(I), a(I);
+    for (int64_t idx = params->ith; idx < KT; idx += params->nth) {
+        odce8_rht_row_cpu(g_base + idx * I, g.data(), signs, I, 1);
+        odce8_rht_row_cpu(u_base + idx * I, u.data(), signs, I, 1);
+        for (int i = 0; i < I; ++i) {
+            float gi = g[i];
+            a[i] = (gi / (1.0f + expf(-gi))) * u[i];
+        }
+        odce8_rht_row_cpu(a.data(), out + idx * I, signs, I, 0);
+    }
+}
+
+void ggml_compute_forward_odce8_moe_gate_up(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * g3 = dst->src[0];
+    const ggml_tensor * u3 = dst->src[1];
+    const ggml_tensor * x_rot = dst->src[2];
+    const ggml_tensor * ids = dst->src[3];
+    const ggml_tensor * g2 = dst->src[4];
+    const ggml_tensor * u2 = dst->src[5];
+    const int64_t H = g3->ne[0];
+    const int64_t I = g3->ne[1];
+    const int64_t n_hot = g3->ne[2];
+    const int64_t K = ids->ne[0];
+    const int64_t T = ids->ne[1];
+    const int64_t KT = K * T;
+    const size_t row_bytes_3b = ggml_row_size(GGML_TYPE_ODCE8_3B, H);
+    const size_t row_bytes_2b = ggml_row_size(GGML_TYPE_ODCE8_2B, H);
+    const uint8_t * g3p = (const uint8_t *) g3->data;
+    const uint8_t * u3p = (const uint8_t *) u3->data;
+    const uint8_t * g2p = g2 ? (const uint8_t *) g2->data : nullptr;
+    const uint8_t * u2p = u2 ? (const uint8_t *) u2->data : nullptr;
+    const float * xp = (const float *) x_rot->data;
+    const int32_t * ip = (const int32_t *) ids->data;
+    float * go = (float *) dst->data;
+    float * uo = go + KT * I;
+    std::vector<float> wr(H);
+    for (int64_t idx = params->ith; idx < KT; idx += params->nth) {
+        int64_t t = idx / K;
+        int32_t e = ip[idx];
+        const float * xt = xp + t * H;
+        for (int64_t r = 0; r < I; ++r) {
+            if (e < n_hot || !g2p) {
+                dequantize_row_odce8_3b((const block_odce8_3b *) (g3p + ((size_t) e * I + r) * row_bytes_3b), wr.data(), H);
+                float ag = 0.0f; for (int64_t c = 0; c < H; ++c) ag += wr[c] * xt[c];
+                go[idx * I + r] = ag;
+                dequantize_row_odce8_3b((const block_odce8_3b *) (u3p + ((size_t) e * I + r) * row_bytes_3b), wr.data(), H);
+                float au = 0.0f; for (int64_t c = 0; c < H; ++c) au += wr[c] * xt[c];
+                uo[idx * I + r] = au;
+            } else {
+                int32_t ec = e - (int32_t) n_hot;
+                dequantize_row_odce8_2b((const block_odce8_2b *) (g2p + ((size_t) ec * I + r) * row_bytes_2b), wr.data(), H);
+                float ag = 0.0f; for (int64_t c = 0; c < H; ++c) ag += wr[c] * xt[c];
+                go[idx * I + r] = ag;
+                dequantize_row_odce8_2b((const block_odce8_2b *) (u2p + ((size_t) ec * I + r) * row_bytes_2b), wr.data(), H);
+                float au = 0.0f; for (int64_t c = 0; c < H; ++c) au += wr[c] * xt[c];
+                uo[idx * I + r] = au;
+            }
+        }
+    }
+}
+
+void ggml_compute_forward_odce8_moe_down_accum(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * d3 = dst->src[0];
+    const ggml_tensor * act_rot = dst->src[1];
+    const ggml_tensor * ids = dst->src[2];
+    const ggml_tensor * wts = dst->src[3];
+    const ggml_tensor * d2 = dst->src[4];
+    const int64_t I = d3->ne[0];
+    const int64_t H = d3->ne[1];
+    const int64_t n_hot = d3->ne[2];
+    const int64_t K = ids->ne[0];
+    const int64_t T = ids->ne[1];
+    const size_t row_bytes_3b = ggml_row_size(GGML_TYPE_ODCE8_3B, I);
+    const size_t row_bytes_2b = ggml_row_size(GGML_TYPE_ODCE8_2B, I);
+    const uint8_t * d3p = (const uint8_t *) d3->data;
+    const uint8_t * d2p = d2 ? (const uint8_t *) d2->data : nullptr;
+    const float * ap = (const float *) act_rot->data;
+    const int32_t * ip = (const int32_t *) ids->data;
+    const float * wp = (const float *) wts->data;
+    float * out = (float *) dst->data;
+    std::vector<float> wr(I);
+    for (int64_t tr = params->ith; tr < T * H; tr += params->nth) {
+        int64_t t = tr / H;
+        int64_t r = tr % H;
+        float acc = 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+            int32_t e = ip[t * K + k];
+            float wk = wp[t * K + k];
+            const float * ak = ap + (t * K + k) * I;
+            if (e < n_hot || !d2p) {
+                dequantize_row_odce8_3b((const block_odce8_3b *) (d3p + ((size_t) e * H + r) * row_bytes_3b), wr.data(), I);
+            } else {
+                int32_t ec = e - (int32_t) n_hot;
+                dequantize_row_odce8_2b((const block_odce8_2b *) (d2p + ((size_t) ec * H + r) * row_bytes_2b), wr.data(), I);
+            }
+            float dot = 0.0f;
+            for (int64_t c = 0; c < I; ++c) dot += wr[c] * ak[c];
+            acc += wk * dot;
+        }
+        out[t * H + r] = acc;
     }
 }
 

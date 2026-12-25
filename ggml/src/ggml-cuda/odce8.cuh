@@ -1,0 +1,33 @@
+#pragma once
+
+#include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+
+void ggml_cuda_dequantize_odce8_3b_f16(const void * vx, half * y, int64_t k, cudaStream_t stream);
+void ggml_cuda_dequantize_odce8_2b_f16(const void * vx, half * y, int64_t k, cudaStream_t stream);
+void ggml_cuda_dequantize_odce8_3b_f32(const void * vx, float * y, int64_t k, cudaStream_t stream);
+void ggml_cuda_dequantize_odce8_2b_f32(const void * vx, float * y, int64_t k, cudaStream_t stream);
+
+void ggml_cuda_op_odce8_mul_mat_vec(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        ggml_tensor * dst);
+
+bool ggml_cuda_op_odce8_mul_mat_wmma(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        ggml_tensor * dst);
+
+void ggml_cuda_op_odce8_f16_gemv_tiny(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        ggml_tensor * dst);
+
+void ggml_cuda_op_odce8_rht(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_op_odce8_rht_swiglu_rht(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_op_odce8_moe_gate_up(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_op_odce8_moe_down_accum(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

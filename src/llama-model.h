@@ -375,6 +375,9 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
     struct ggml_tensor * ffn_up_exps_b     = nullptr;
     struct ggml_tensor * ffn_gate_up_exps_b = nullptr;
+    struct ggml_tensor * ffn_gate_exps_2b  = nullptr;
+    struct ggml_tensor * ffn_down_exps_2b  = nullptr;
+    struct ggml_tensor * ffn_up_exps_2b    = nullptr;
 
     // ff MoE latent proj
     struct ggml_tensor * ffn_latent_down = nullptr;
@@ -1006,6 +1009,11 @@ struct llama_model {
 
     // the gguf metadata string arrays kept after load, see load_hparams()
     std::unordered_map<std::string, std::vector<std::string>> gguf_kv_arr;
+
+    // ODC-E8 metadata tensors
+    std::unordered_map<int64_t, struct ggml_tensor *> odce8_rht_signs;
+    std::unordered_map<const struct ggml_tensor *, std::pair<struct ggml_tensor *, struct ggml_tensor *>> odce8_hsvd;
+    struct ggml_tensor * add_odce8_rht_signs(const std::string & name, const int8_t * sdata, int64_t d);
 
     // list of devices used in this model
     std::vector<llama_device> devices;

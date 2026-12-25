@@ -782,6 +782,30 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_f8_e4m3,
         .from_float_ref           = (ggml_from_float_t) quantize_row_f8_e4m3_ref,
     },
+    [GGML_TYPE_ODCE8_3B] = {
+        .type_name                = "odce8_3b",
+        .blck_size                = QK_ODCE8,
+        .type_size                = sizeof(block_odce8_3b),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_odce8_3b,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_odce8_3b_ref,
+    },
+    [GGML_TYPE_ODCE8_2B] = {
+        .type_name                = "odce8_2b",
+        .blck_size                = QK_ODCE8,
+        .type_size                = sizeof(block_odce8_2b),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_odce8_2b,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_odce8_2b_ref,
+    },
+    [GGML_TYPE_ODCE8_3B_128] = {
+        .type_name                = "odce8_3b_128",
+        .blck_size                = QK_ODCE8_128,
+        .type_size                = sizeof(block_odce8_3b_128),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_odce8_3b_128,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_odce8_3b_128_ref,
+    },
     [GGML_TYPE_Q2_K] = {
         .type_name                = "q2_K",
         .blck_size                = QK_K,
@@ -1128,9 +1152,14 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "ODCE8_RHT",
+    "ODCE8_RHT_SWIGLU_RHT",
+    "ODCE8_MOE_GATE_UP",
+    "ODCE8_MOE_DOWN_ACCUM",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1245,9 +1274,14 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "odce8_rht(x, signs, inv)",
+    "odce8_rht_swiglu_rht(gu_rot, signs)",
+    "odce8_moe_gate_up(g3, u3, x_rot, ids, g2, u2)",
+    "odce8_moe_down_accum(d3, act_rot, ids, w, d2)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6867,6 +6901,97 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     result->src[2] = post;
     result->src[3] = comb;
 
+    return result;
+}
+
+// ggml_odce8_rht
+struct ggml_tensor * ggml_odce8_rht(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * signs_i8,
+        int                   inv) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(signs_i8->type == GGML_TYPE_I8);
+    GGML_ASSERT(signs_i8->ne[0] == x->ne[0]);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+    result->op     = GGML_OP_ODCE8_RHT;
+    result->src[0] = x;
+    result->src[1] = signs_i8;
+    ggml_set_op_params_i32(result, 0, inv);
+    return result;
+}
+
+// ggml_odce8_rht_swiglu_rht
+struct ggml_tensor * ggml_odce8_rht_swiglu_rht(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gu_rot,
+        struct ggml_tensor  * signs_i8) {
+    GGML_ASSERT(gu_rot->type == GGML_TYPE_F32);
+    GGML_ASSERT(gu_rot->ne[3] == 2);
+    GGML_ASSERT(signs_i8->type == GGML_TYPE_I8);
+    GGML_ASSERT(signs_i8->ne[0] == gu_rot->ne[0]);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, gu_rot->ne[0], gu_rot->ne[1], gu_rot->ne[2]);
+    result->op     = GGML_OP_ODCE8_RHT_SWIGLU_RHT;
+    result->src[0] = gu_rot;
+    result->src[1] = signs_i8;
+    return result;
+}
+
+// ggml_odce8_moe_gate_up
+struct ggml_tensor * ggml_odce8_moe_gate_up(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gate_3b,
+        struct ggml_tensor  * up_3b,
+        struct ggml_tensor  * x_rot,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * gate_2b,
+        struct ggml_tensor  * up_2b) {
+    GGML_ASSERT(gate_3b->type == GGML_TYPE_ODCE8_3B && up_3b->type == GGML_TYPE_ODCE8_3B);
+    GGML_ASSERT(x_rot->type == GGML_TYPE_F32);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(gate_3b->ne[0] == x_rot->ne[0]);
+    if (gate_2b || up_2b) {
+        GGML_ASSERT(gate_2b && up_2b);
+        GGML_ASSERT(gate_2b->type == GGML_TYPE_ODCE8_2B && up_2b->type == GGML_TYPE_ODCE8_2B);
+    }
+    const int64_t I = gate_3b->ne[1];
+    const int64_t K = ids->ne[0];
+    const int64_t T = ids->ne[1];
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, I, K, T, 2);
+    result->op     = GGML_OP_ODCE8_MOE_GATE_UP;
+    result->src[0] = gate_3b;
+    result->src[1] = up_3b;
+    result->src[2] = x_rot;
+    result->src[3] = ids;
+    result->src[4] = gate_2b;
+    result->src[5] = up_2b;
+    return result;
+}
+
+// ggml_odce8_moe_down_accum
+struct ggml_tensor * ggml_odce8_moe_down_accum(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * down_3b,
+        struct ggml_tensor  * act_rot,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * down_2b) {
+    GGML_ASSERT(down_3b->type == GGML_TYPE_ODCE8_3B);
+    GGML_ASSERT(act_rot->type == GGML_TYPE_F32);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    if (down_2b) {
+        GGML_ASSERT(down_2b->type == GGML_TYPE_ODCE8_2B);
+    }
+    const int64_t H = down_3b->ne[1];
+    const int64_t T = ids->ne[1];
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T);
+    result->op     = GGML_OP_ODCE8_MOE_DOWN_ACCUM;
+    result->src[0] = down_3b;
+    result->src[1] = act_rot;
+    result->src[2] = ids;
+    result->src[3] = weights;
+    result->src[4] = down_2b;
     return result;
 }
 

@@ -321,6 +321,27 @@ typedef struct {
 } block_ptq1_0;
 static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0 / 64 + (QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5, "wrong ptq1_0 block size/padding");
 
+// ODC-E8 Voronoi lattice blocks
+#define QK_ODCE8 512
+typedef struct {
+    ggml_half d;
+    uint8_t qs[192]; // 64 x 24-bit E8/8E8 Voronoi codes (3.03125 bpw)
+} block_odce8_3b;
+static_assert(sizeof(block_odce8_3b) == 194, "wrong odce8_3b block size/padding");
+
+typedef struct {
+    ggml_half d;
+    uint8_t qs[128]; // 64 x 16-bit E8/4E8 Voronoi codes (2.03125 bpw)
+} block_odce8_2b;
+static_assert(sizeof(block_odce8_2b) == 130, "wrong odce8_2b block size/padding");
+
+#define QK_ODCE8_128 128
+typedef struct {
+    ggml_half d;
+    uint8_t qs[48]; // 16 x 24-bit E8/8E8 Voronoi codes (+ 128-pt RHT_inv on CPU decode)
+} block_odce8_3b_128;
+static_assert(sizeof(block_odce8_3b_128) == 50, "wrong odce8_3b_128 block size/padding");
+
 //
 // Super-block quantization structures
 //

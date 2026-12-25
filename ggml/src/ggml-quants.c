@@ -2598,6 +2598,195 @@ size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
     return nrow * row_size;
 }
 
+// ====================== ODC-E8 Voronoi Lattice (de)-quantization ======================
+
+static int8_t g_odce8_engram_rht_signs[128] = {
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+};
+
+void ggml_odce8_set_engram_rht_signs(const int8_t signs[128]) {
+    if (signs) {
+        memcpy(g_odce8_engram_rht_signs, signs, 128);
+    }
+}
+
+static inline void odce8_nearest_d8_cpu(const float x[8], float z[8]) {
+    float sum_z = 0.0f;
+    float max_abs_diff = -1.0f;
+    int max_idx = 0;
+    float max_diff = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        float zi = rintf(x[i]);
+        float d = x[i] - zi;
+        float ad = fabsf(d);
+        z[i] = zi;
+        sum_z += zi;
+        if (ad > max_abs_diff) {
+            max_abs_diff = ad;
+            max_idx = i;
+            max_diff = d;
+        }
+    }
+    int si = (int) rintf(sum_z);
+    if (si & 1) {
+        z[max_idx] += (max_diff >= 0.0f) ? 1.0f : -1.0f;
+    }
+}
+
+static inline void odce8_nearest_e8_cpu(const float x[8], float p[8]) {
+    float p1[8], p2[8], xm[8];
+    odce8_nearest_d8_cpu(x, p1);
+    for (int i = 0; i < 8; ++i) xm[i] = x[i] - 0.5f;
+    odce8_nearest_d8_cpu(xm, p2);
+    float d1 = 0.0f, d2 = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        p2[i] += 0.5f;
+        float e1 = x[i] - p1[i];
+        float e2 = x[i] - p2[i];
+        d1 += e1 * e1;
+        d2 += e2 * e2;
+    }
+    if (d1 <= d2) {
+        for (int i = 0; i < 8; ++i) p[i] = p1[i];
+    } else {
+        for (int i = 0; i < 8; ++i) p[i] = p2[i];
+    }
+}
+
+static inline void odce8_decode_3bytes_cpu(uint8_t b0, uint8_t b1, uint8_t b2, float out8[8]) {
+    uint32_t bits = (uint32_t) b0 | ((uint32_t) b1 << 8) | ((uint32_t) b2 << 16);
+    float u0 = (float) (bits & 7U);
+    float u1 = (float) ((bits >> 3) & 7U);
+    float u2 = (float) ((bits >> 6) & 7U);
+    float u3 = (float) ((bits >> 9) & 7U);
+    float u4 = (float) ((bits >> 12) & 7U);
+    float u5 = (float) ((bits >> 15) & 7U);
+    float u6 = (float) ((bits >> 18) & 7U);
+    float u7 = (float) ((bits >> 21) & 7U);
+    float h = 0.5f * u7;
+    float q[8], q8[8], c[8];
+    q[0] = (2.0f * u0 - u1) + h;
+    q[1] = (u1 - u2) + h;
+    q[2] = (u2 - u3) + h;
+    q[3] = (u3 - u4) + h;
+    q[4] = (u4 - u5) + h;
+    q[5] = (u5 - u6) + h;
+    q[6] = u6 + h;
+    q[7] = h;
+    for (int i = 0; i < 8; ++i) q8[i] = q[i] * 0.125f;
+    odce8_nearest_e8_cpu(q8, c);
+    for (int i = 0; i < 8; ++i) out8[i] = q[i] - 8.0f * c[i];
+}
+
+static inline void odce8_decode_2bytes_cpu(uint8_t b0, uint8_t b1, float out8[8]) {
+    uint32_t bits = (uint32_t) b0 | ((uint32_t) b1 << 8);
+    float u0 = (float) (bits & 3U);
+    float u1 = (float) ((bits >> 2) & 3U);
+    float u2 = (float) ((bits >> 4) & 3U);
+    float u3 = (float) ((bits >> 6) & 3U);
+    float u4 = (float) ((bits >> 8) & 3U);
+    float u5 = (float) ((bits >> 10) & 3U);
+    float u6 = (float) ((bits >> 12) & 3U);
+    float u7 = (float) ((bits >> 14) & 3U);
+    float h = 0.5f * u7;
+    float q[8], q4[8], c[8];
+    q[0] = (2.0f * u0 - u1) + h;
+    q[1] = (u1 - u2) + h;
+    q[2] = (u2 - u3) + h;
+    q[3] = (u3 - u4) + h;
+    q[4] = (u4 - u5) + h;
+    q[5] = (u5 - u6) + h;
+    q[6] = u6 + h;
+    q[7] = h;
+    for (int i = 0; i < 8; ++i) q4[i] = q[i] * 0.25f;
+    odce8_nearest_e8_cpu(q4, c);
+    for (int i = 0; i < 8; ++i) out8[i] = q[i] - 4.0f * c[i];
+}
+
+void dequantize_row_odce8_3b(const block_odce8_3b * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_ODCE8 == 0);
+    const int64_t nb = k / QK_ODCE8;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint8_t * qs = x[i].qs;
+        for (int b = 0; b < 64; ++b) {
+            float p[8];
+            odce8_decode_3bytes_cpu(qs[b * 3 + 0], qs[b * 3 + 1], qs[b * 3 + 2], p);
+            for (int j = 0; j < 8; ++j) {
+                y[b * 8 + j] = p[j] * d;
+            }
+        }
+        y += QK_ODCE8;
+    }
+}
+
+void dequantize_row_odce8_2b(const block_odce8_2b * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_ODCE8 == 0);
+    const int64_t nb = k / QK_ODCE8;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint8_t * qs = x[i].qs;
+        for (int b = 0; b < 64; ++b) {
+            float p[8];
+            odce8_decode_2bytes_cpu(qs[b * 2 + 0], qs[b * 2 + 1], p);
+            for (int j = 0; j < 8; ++j) {
+                y[b * 8 + j] = p[j] * d;
+            }
+        }
+        y += QK_ODCE8;
+    }
+}
+
+void dequantize_row_odce8_3b_128(const block_odce8_3b_128 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_ODCE8_128 == 0);
+    const int64_t nb = k / QK_ODCE8_128;
+    const float inv_sqrt_128 = 0.08838834764831845f; // 1 / sqrt(128)
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint8_t * qs = x[i].qs;
+        float buf[128];
+        for (int b = 0; b < 16; ++b) {
+            float p[8];
+            odce8_decode_3bytes_cpu(qs[b * 3 + 0], qs[b * 3 + 1], qs[b * 3 + 2], p);
+            for (int j = 0; j < 8; ++j) {
+                buf[b * 8 + j] = p[j] * d;
+            }
+        }
+        for (int step = 1; step < 128; step <<= 1) {
+            for (int j = 0; j < 128; j += step << 1) {
+                for (int r = 0; r < step; ++r) {
+                    float a = buf[j + r];
+                    float c = buf[j + r + step];
+                    buf[j + r] = a + c;
+                    buf[j + r + step] = a - c;
+                }
+            }
+        }
+        for (int j = 0; j < 128; ++j) {
+            y[j] = buf[j] * inv_sqrt_128 * (float) g_odce8_engram_rht_signs[j];
+        }
+        y += QK_ODCE8_128;
+    }
+}
+
+void quantize_row_odce8_3b_ref(const float * GGML_RESTRICT x, block_odce8_3b * GGML_RESTRICT y, int64_t k) {
+    (void) x; (void) y; (void) k;
+    GGML_ABORT("quantize_row_odce8_3b_ref not used (export packed ODCE8 directly)");
+}
+
+void quantize_row_odce8_2b_ref(const float * GGML_RESTRICT x, block_odce8_2b * GGML_RESTRICT y, int64_t k) {
+    (void) x; (void) y; (void) k;
+    GGML_ABORT("quantize_row_odce8_2b_ref not used (export packed ODCE8 directly)");
+}
+
+void quantize_row_odce8_3b_128_ref(const float * GGML_RESTRICT x, block_odce8_3b_128 * GGML_RESTRICT y, int64_t k) {
+    (void) x; (void) y; (void) k;
+    GGML_ABORT("quantize_row_odce8_3b_128_ref not used (export packed ODCE8 directly)");
+}
+
 // ====================== "True" 2-bit (de)-quantization
 
 void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
@@ -5811,6 +6000,18 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_PTQ1_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_ptq1_0, data, nb);
+            } break;
+        case GGML_TYPE_ODCE8_3B:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_odce8_3b, data, nb);
+            } break;
+        case GGML_TYPE_ODCE8_2B:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_odce8_2b, data, nb);
+            } break;
+        case GGML_TYPE_ODCE8_3B_128:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_odce8_3b_128, data, nb);
             } break;
         case GGML_TYPE_IQ1_S:
             {

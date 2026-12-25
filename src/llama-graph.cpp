@@ -1919,6 +1919,22 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
+    if (w->type == GGML_TYPE_ODCE8_3B || w->type == GGML_TYPE_ODCE8_2B) {
+        auto it_in  = model.odce8_rht_signs.find(w->ne[0]);
+        auto it_out = model.odce8_rht_signs.find(w->ne[1]);
+        GGML_ASSERT(it_in != model.odce8_rht_signs.end() && it_out != model.odce8_rht_signs.end());
+        ggml_tensor * cur_rot = ggml_odce8_rht(ctx0, cur, it_in->second, 0);
+        ggml_tensor * y_rot   = ggml_mul_mat(ctx0, w, cur_rot);
+        ggml_tensor * res     = ggml_odce8_rht(ctx0, y_rot, it_out->second, 1);
+        auto it_h = model.odce8_hsvd.find(w);
+        if (it_h != model.odce8_hsvd.end()) {
+            ggml_tensor * hb = ggml_mul_mat(ctx0, it_h->second.second, cur);
+            ggml_tensor * ha = ggml_mul_mat(ctx0, it_h->second.first, hb);
+            res = ggml_add(ctx0, res, ha);
+        }
+        return res;
+    }
+
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));

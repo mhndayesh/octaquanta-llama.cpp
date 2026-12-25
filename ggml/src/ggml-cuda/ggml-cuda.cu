@@ -36,6 +36,96 @@
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
+#include "ggml-cuda/odce8.cuh"
+#include <map>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+struct Odce8OpStat {
+    uint64_t count = 0;
+    double total_ms = 0.0;
+};
+
+struct Odce8ProfilerState {
+    bool prof_enabled = false;
+    bool graph_stats = false;
+    uint64_t g_captures = 0;
+    uint64_t g_replays = 0;
+    uint64_t g_fallbacks = 0;
+    uint64_t g_incompat = 0;
+    std::map<std::string, Odce8OpStat> stats;
+    cudaEvent_t ev0[GGML_CUDA_MAX_DEVICES] = {nullptr};
+    cudaEvent_t ev1[GGML_CUDA_MAX_DEVICES] = {nullptr};
+    bool events_init[GGML_CUDA_MAX_DEVICES] = {false};
+
+    Odce8ProfilerState() {
+        const char * p = std::getenv("ODCE8_PROFILE");
+        prof_enabled = (p && p[0] != '\0' && p[0] != '0');
+        const char * gs = std::getenv("ODCE8_GRAPH_STATS");
+        graph_stats = (gs && gs[0] != '\0' && gs[0] != '0');
+    }
+
+    ~Odce8ProfilerState() {
+        if (graph_stats) {
+            std::fprintf(stderr, "\n[ODCE8_GRAPH_STATS] captures=%llu replays=%llu fallbacks=%llu incompat=%llu\n",
+                (unsigned long long) g_captures,
+                (unsigned long long) g_replays,
+                (unsigned long long) g_fallbacks,
+                (unsigned long long) g_incompat);
+        }
+        if (prof_enabled && !stats.empty()) {
+            std::vector<std::pair<std::string, Odce8OpStat>> rows(stats.begin(), stats.end());
+            std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) {
+                return a.second.total_ms > b.second.total_ms;
+            });
+            double grand = 0.0;
+            uint64_t total_ops = 0;
+            for (const auto & r : rows) {
+                grand += r.second.total_ms;
+                total_ops += r.second.count;
+            }
+            std::fprintf(stderr, "\n=== ODCE8_PROFILE SUMMARY (total=%.3f ms, launches=%llu) ===\n",
+                grand, (unsigned long long) total_ops);
+            int limit = std::min<int>((int) rows.size(), 30);
+            for (int i = 0; i < limit; ++i) {
+                const auto & r = rows[i];
+                double pct = grand > 0.0 ? (100.0 * r.second.total_ms / grand) : 0.0;
+                double avg_us = r.second.count > 0 ? (1000.0 * r.second.total_ms / (double) r.second.count) : 0.0;
+                std::fprintf(stderr, "  %2d. %6.2f%% | %9.3f ms | %6llu calls | %8.2f us/call | %s\n",
+                    i + 1, pct, r.second.total_ms, (unsigned long long) r.second.count, avg_us, r.first.c_str());
+            }
+            const char * jp = std::getenv("ODCE8_PROFILE_JSON");
+            if (jp && jp[0] != '\0') {
+                FILE * fp = std::fopen(jp, "w");
+                if (fp) {
+                    std::fprintf(fp, "{\n  \"total_ms\": %.4f,\n  \"total_launches\": %llu,\n", grand, (unsigned long long) total_ops);
+                    std::fprintf(fp, "  \"graph_captures\": %llu, \"graph_replays\": %llu, \"graph_fallbacks\": %llu, \"graph_incompat\": %llu,\n",
+                        (unsigned long long) g_captures, (unsigned long long) g_replays,
+                        (unsigned long long) g_fallbacks, (unsigned long long) g_incompat);
+                    std::fprintf(fp, "  \"ops\": [\n");
+                    for (size_t i = 0; i < rows.size(); ++i) {
+                        const auto & r = rows[i];
+                        double pct = grand > 0.0 ? (100.0 * r.second.total_ms / grand) : 0.0;
+                        double avg_us = r.second.count > 0 ? (1000.0 * r.second.total_ms / (double) r.second.count) : 0.0;
+                        std::fprintf(fp, "    {\"key\": \"%s\", \"count\": %llu, \"total_ms\": %.4f, \"avg_us\": %.3f, \"pct\": %.3f}%s\n",
+                            r.first.c_str(), (unsigned long long) r.second.count, r.second.total_ms, avg_us, pct,
+                            (i + 1 < rows.size()) ? "," : "");
+                    }
+                    std::fprintf(fp, "  ]\n}\n");
+                    std::fclose(fp);
+                }
+            }
+        }
+    }
+};
+
+static Odce8ProfilerState & odce8_prof() {
+    static Odce8ProfilerState st;
+    return st;
+}
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -2324,6 +2414,18 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_DSV4_HC_POST:
             ggml_cuda_op_dsv4_hc_post(ctx, dst);
             break;
+        case GGML_OP_ODCE8_RHT:
+            ggml_cuda_op_odce8_rht(ctx, dst);
+            break;
+        case GGML_OP_ODCE8_RHT_SWIGLU_RHT:
+            ggml_cuda_op_odce8_rht_swiglu_rht(ctx, dst);
+            break;
+        case GGML_OP_ODCE8_MOE_GATE_UP:
+            ggml_cuda_op_odce8_moe_gate_up(ctx, dst);
+            break;
+        case GGML_OP_ODCE8_MOE_DOWN_ACCUM:
+            ggml_cuda_op_odce8_moe_down_accum(ctx, dst);
+            break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
             break;
@@ -2522,6 +2624,12 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+        if (node->op == GGML_OP_ODCE8_MOE_GATE_UP && node->src[3]->ne[1] > 8) {
+            use_cuda_graph = false;
+        }
+        if (node->op == GGML_OP_ODCE8_MOE_DOWN_ACCUM && node->src[2]->ne[1] > 8) {
+            use_cuda_graph = false;
+        }
         if (node->op == GGML_OP_MUL_MAT_ID) {
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
             if (ggml_cuda_mul_mat_id_needs_sync(node, cc)) {
@@ -2888,7 +2996,44 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                bool ok = false;
+                auto & prof = odce8_prof();
+                if (prof.prof_enabled && !use_cuda_graph) {
+                    const int pdev = cuda_ctx->device;
+                    if (!prof.events_init[pdev]) {
+#if defined(GGML_USE_HIP)
+                        CUDA_CHECK(hipEventCreate(&prof.ev0[pdev]));
+                        CUDA_CHECK(hipEventCreate(&prof.ev1[pdev]));
+#else
+                        CUDA_CHECK(cudaEventCreate(&prof.ev0[pdev]));
+                        CUDA_CHECK(cudaEventCreate(&prof.ev1[pdev]));
+#endif
+                        prof.events_init[pdev] = true;
+                    }
+                    cudaStream_t pst = cuda_ctx->stream();
+                    CUDA_CHECK(cudaEventRecord(prof.ev0[pdev], pst));
+                    ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                    CUDA_CHECK(cudaEventRecord(prof.ev1[pdev], pst));
+                    CUDA_CHECK(cudaEventSynchronize(prof.ev1[pdev]));
+                    float ms = 0.0f;
+#if defined(GGML_USE_HIP)
+                    CUDA_CHECK(hipEventElapsedTime(&ms, prof.ev0[pdev], prof.ev1[pdev]));
+#else
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, prof.ev0[pdev], prof.ev1[pdev]));
+#endif
+                    char key[160];
+                    const char * s0t = node->src[0] ? ggml_type_name(node->src[0]->type) : "none";
+                    int64_t ne0 = node->src[0] ? node->src[0]->ne[0] : 0;
+                    int64_t ne1 = node->src[0] ? node->src[0]->ne[1] : 0;
+                    int64_t nt  = node->ne[1];
+                    std::snprintf(key, sizeof(key), "%s[%s](%lldx%lld,T=%lld)",
+                        ggml_op_name(node->op), s0t, (long long) ne0, (long long) ne1, (long long) nt);
+                    auto & st = prof.stats[std::string(key)];
+                    st.count++;
+                    st.total_ms += (double) ms;
+                } else {
+                    ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -2912,6 +3057,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             graph->instances.resize(n_chunks);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
+            if (odce8_prof().graph_stats) odce8_prof().g_captures++;
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
             if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
@@ -2923,6 +3069,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     }
 
     if (use_cuda_graph && !cuda_graph_update_required) {
+        if (odce8_prof().graph_stats) odce8_prof().g_replays++;
         // the chunks were launched during capture, otherwise launch them here
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
@@ -2966,10 +3113,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    if (!odce8_prof().prof_enabled && graph->is_enabled()) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
+        if (!graph_compatible && odce8_prof().graph_stats) odce8_prof().g_incompat++;
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
@@ -3001,6 +3149,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    if (!use_cuda_graph && odce8_prof().graph_stats) {
+        odce8_prof().g_fallbacks++;
+    }
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -3741,6 +3892,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q8_0:
                     case GGML_TYPE_MXFP4:
                     case GGML_TYPE_NVFP4:
+                    case GGML_TYPE_ODCE8_3B:
+                    case GGML_TYPE_ODCE8_2B:
                     case GGML_TYPE_F8_E4M3:
                     case GGML_TYPE_Q2_K:
                     case GGML_TYPE_Q3_K:
@@ -4126,6 +4279,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
                 op->src[0]->type == op->type && op->src[1]->type == op->type && op->src[2]->type == op->type &&
                 (op->src[3] == nullptr || op->src[3]->type == op->type);
+        case GGML_OP_ODCE8_RHT:
+        case GGML_OP_ODCE8_RHT_SWIGLU_RHT:
+        case GGML_OP_ODCE8_MOE_GATE_UP:
+        case GGML_OP_ODCE8_MOE_DOWN_ACCUM:
+            return true;
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);

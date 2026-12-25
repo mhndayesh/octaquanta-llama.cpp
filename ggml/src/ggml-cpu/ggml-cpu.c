@@ -2300,6 +2300,22 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_dsv4_hc_post(params, tensor);
             } break;
+        case GGML_OP_ODCE8_RHT:
+            {
+                ggml_compute_forward_odce8_rht(params, tensor);
+            } break;
+        case GGML_OP_ODCE8_RHT_SWIGLU_RHT:
+            {
+                ggml_compute_forward_odce8_rht_swiglu_rht(params, tensor);
+            } break;
+        case GGML_OP_ODCE8_MOE_GATE_UP:
+            {
+                ggml_compute_forward_odce8_moe_gate_up(params, tensor);
+            } break;
+        case GGML_OP_ODCE8_MOE_DOWN_ACCUM:
+            {
+                ggml_compute_forward_odce8_moe_down_accum(params, tensor);
+            } break;
         case GGML_OP_TOP_K_MASK:
             {
                 ggml_compute_forward_top_k_mask(params, tensor);
@@ -2487,6 +2503,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
+        case GGML_OP_ODCE8_RHT:
+        case GGML_OP_ODCE8_RHT_SWIGLU_RHT:
+        case GGML_OP_ODCE8_MOE_GATE_UP:
+        case GGML_OP_ODCE8_MOE_DOWN_ACCUM:
             {
                 n_tasks = n_threads;
             } break;

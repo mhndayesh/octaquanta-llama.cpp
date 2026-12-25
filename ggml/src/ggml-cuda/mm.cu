@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mm.cuh"
+#include "odce8.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
 #include "fusion.cuh"
@@ -476,6 +477,31 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    if (src0->type == GGML_TYPE_ODCE8_3B || src0->type == GGML_TYPE_ODCE8_2B) {
+        if (src1->ne[1] <= 8 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            ggml_cuda_op_odce8_mul_mat_vec(ctx, src0, src1, dst);
+            return false;
+        }
+        if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+            if (ggml_cuda_op_odce8_mul_mat_wmma(ctx, src0, src1, dst)) {
+                return false;
+            }
+        }
+        return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+    }
+
+    // Bypass 23 us hipBLAS cliff on tiny H-SVD core_b F16 GEMV (M <= 256, T == 1)
+    if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 &&
+        src0->ne[1] <= 256 && (src0->ne[0] & 7) == 0 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        ggml_cuda_op_odce8_f16_gemv_tiny(ctx, src0, src1, dst);
+        return false;
+    }
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;

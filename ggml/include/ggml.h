@@ -260,6 +260,9 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
+        GGML_TYPE_ODCE8_3B     = 44, // E8/8E8 3-bit Voronoi lattice (QK=512, 194 B)
+        GGML_TYPE_ODCE8_2B     = 45, // E8/4E8 2-bit Voronoi lattice (QK=512, 130 B)
+        GGML_TYPE_ODCE8_3B_128 = 46, // E8/8E8 3-bit Voronoi lattice + 128-pt RHT_inv (QK=128, 50 B)
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };
@@ -436,6 +439,11 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+
+        GGML_OP_ODCE8_RHT,
+        GGML_OP_ODCE8_RHT_SWIGLU_RHT,
+        GGML_OP_ODCE8_MOE_GATE_UP,
+        GGML_OP_ODCE8_MOE_DOWN_ACCUM,
 
         GGML_OP_COUNT,
     };
@@ -2549,6 +2557,37 @@ extern "C" {
             struct ggml_tensor  * k,
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
+
+    // ODC-E8 Voronoi lattice + matrix-free Kronecker Hadamard ops
+    GGML_API void ggml_odce8_set_engram_rht_signs(const int8_t signs[128]);
+
+    GGML_API struct ggml_tensor * ggml_odce8_rht(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * signs_i8,
+            int                   inv);
+
+    GGML_API struct ggml_tensor * ggml_odce8_rht_swiglu_rht(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gu_rot,
+            struct ggml_tensor  * signs_i8);
+
+    GGML_API struct ggml_tensor * ggml_odce8_moe_gate_up(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate_3b,
+            struct ggml_tensor  * up_3b,
+            struct ggml_tensor  * x_rot,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * gate_2b,
+            struct ggml_tensor  * up_2b);
+
+    GGML_API struct ggml_tensor * ggml_odce8_moe_down_accum(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * down_3b,
+            struct ggml_tensor  * act_rot,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * down_2b);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
