@@ -37,10 +37,12 @@
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/odce8.cuh"
+#include <atomic>
 #include <map>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -52,10 +54,11 @@ struct Odce8OpStat {
 struct Odce8ProfilerState {
     bool prof_enabled = false;
     bool graph_stats = false;
-    uint64_t g_captures = 0;
-    uint64_t g_replays = 0;
-    uint64_t g_fallbacks = 0;
-    uint64_t g_incompat = 0;
+    std::atomic<uint64_t> g_captures{0};
+    std::atomic<uint64_t> g_replays{0};
+    std::atomic<uint64_t> g_fallbacks{0};
+    std::atomic<uint64_t> g_incompat{0};
+    std::mutex mtx;
     std::map<std::string, Odce8OpStat> stats;
     cudaEvent_t ev0[GGML_CUDA_MAX_DEVICES] = {nullptr};
     cudaEvent_t ev1[GGML_CUDA_MAX_DEVICES] = {nullptr};
@@ -69,12 +72,14 @@ struct Odce8ProfilerState {
     }
 
     ~Odce8ProfilerState() {
+        // NOTE: ev0/ev1 are intentionally not destroyed during static teardown to avoid
+        // post-reset HIP runtime heap corruption on Windows.
         if (graph_stats) {
             std::fprintf(stderr, "\n[ODCE8_GRAPH_STATS] captures=%llu replays=%llu fallbacks=%llu incompat=%llu\n",
-                (unsigned long long) g_captures,
-                (unsigned long long) g_replays,
-                (unsigned long long) g_fallbacks,
-                (unsigned long long) g_incompat);
+                (unsigned long long) g_captures.load(std::memory_order_relaxed),
+                (unsigned long long) g_replays.load(std::memory_order_relaxed),
+                (unsigned long long) g_fallbacks.load(std::memory_order_relaxed),
+                (unsigned long long) g_incompat.load(std::memory_order_relaxed));
         }
         if (prof_enabled && !stats.empty()) {
             std::vector<std::pair<std::string, Odce8OpStat>> rows(stats.begin(), stats.end());
@@ -103,8 +108,10 @@ struct Odce8ProfilerState {
                 if (fp) {
                     std::fprintf(fp, "{\n  \"total_ms\": %.4f,\n  \"total_launches\": %llu,\n", grand, (unsigned long long) total_ops);
                     std::fprintf(fp, "  \"graph_captures\": %llu, \"graph_replays\": %llu, \"graph_fallbacks\": %llu, \"graph_incompat\": %llu,\n",
-                        (unsigned long long) g_captures, (unsigned long long) g_replays,
-                        (unsigned long long) g_fallbacks, (unsigned long long) g_incompat);
+                        (unsigned long long) g_captures.load(std::memory_order_relaxed),
+                        (unsigned long long) g_replays.load(std::memory_order_relaxed),
+                        (unsigned long long) g_fallbacks.load(std::memory_order_relaxed),
+                        (unsigned long long) g_incompat.load(std::memory_order_relaxed));
                     std::fprintf(fp, "  \"ops\": [\n");
                     for (size_t i = 0; i < rows.size(); ++i) {
                         const auto & r = rows[i];
@@ -3005,6 +3012,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 bool ok = false;
                 auto & prof = odce8_prof();
                 if (prof.prof_enabled && !use_cuda_graph) {
+                    std::lock_guard<std::mutex> prof_lock(prof.mtx);
                     const int pdev = cuda_ctx->device;
                     if (!prof.events_init[pdev]) {
 #if defined(GGML_USE_HIP)
@@ -3063,7 +3071,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             graph->instances.resize(n_chunks);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
-            if (odce8_prof().graph_stats) odce8_prof().g_captures++;
+            if (odce8_prof().graph_stats) odce8_prof().g_captures.fetch_add(1, std::memory_order_relaxed);
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
             if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
@@ -3075,7 +3083,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     }
 
     if (use_cuda_graph && !cuda_graph_update_required) {
-        if (odce8_prof().graph_stats) odce8_prof().g_replays++;
+        if (odce8_prof().graph_stats) odce8_prof().g_replays.fetch_add(1, std::memory_order_relaxed);
         // the chunks were launched during capture, otherwise launch them here
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
@@ -3123,7 +3131,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
-        if (!graph_compatible && odce8_prof().graph_stats) odce8_prof().g_incompat++;
+        if (!graph_compatible && odce8_prof().graph_stats) odce8_prof().g_incompat.fetch_add(1, std::memory_order_relaxed);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
@@ -3156,7 +3164,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif // USE_CUDA_GRAPH
 
     if (!use_cuda_graph && odce8_prof().graph_stats) {
-        odce8_prof().g_fallbacks++;
+        odce8_prof().g_fallbacks.fetch_add(1, std::memory_order_relaxed);
     }
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
@@ -4286,12 +4294,33 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 op->src[0]->type == op->type && op->src[1]->type == op->type && op->src[2]->type == op->type &&
                 (op->src[3] == nullptr || op->src[3]->type == op->type);
         case GGML_OP_ODCE8_RHT:
+            {
+                const int64_t dim = op->src[0]->ne[0];
+                const int64_t p2  = dim > 0 ? (dim & -dim) : 0;
+                const int64_t m   = p2 > 0 ? (dim / p2) : 0;
+                return dim > 0 && (m == 1 || m == 3) && (size_t) dim * sizeof(float) <= 49152;
+            }
         case GGML_OP_ODCE8_RHT_SWIGLU_RHT:
+            {
+                const int64_t I = op->src[0]->ne[0];
+                return I > 0 && (I & (I - 1)) == 0 && (size_t) (2 * I) * sizeof(float) <= 49152;
+            }
         case GGML_OP_ODCE8_MOE_GATE_UP:
         case GGML_OP_ODCE8_MOE_DOWN_ACCUM:
+            {
+                const int64_t n_total = op->src[0]->ne[2] + (op->src[4] ? op->src[4]->ne[2] : 0);
+                return n_total > 0 && n_total <= 256;
+            }
         case GGML_OP_ODCE8_MOE_ROUTER:
+            return op->src[0]->ne[0] <= 256 && ggml_get_op_params_i32(op, 0) <= 8;
         case GGML_OP_ODCE8_RHT_INV_ADD_HSVD:
-            return true;
+            {
+                const int64_t M     = op->src[0]->ne[0];
+                const int64_t r     = op->src[2]->ne[0];
+                const int64_t p2    = M > 0 ? (M & -M) : 0;
+                const int64_t m_fac = p2 > 0 ? (M / p2) : 0;
+                return M > 0 && (m_fac == 1 || m_fac == 3) && (size_t) (M + r) * sizeof(float) <= 49152;
+            }
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);

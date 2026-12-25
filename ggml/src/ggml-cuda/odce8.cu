@@ -1,6 +1,8 @@
 #include "odce8.cuh"
 #include "common-arch.cuh"
 
+#include <algorithm>
+#include <atomic>
 #include <vector>
 #include <cstring>
 #include <cstdlib>
@@ -58,8 +60,30 @@ static __device__ __forceinline__ float odce8_warp_max(float v) {
 // + Per-Device 512 KiB 2-bit LUT & Zero-Array Low-VGPR 3-bit Fused Dot
 // =========================================================================
 
-static uint64_t * g_odce8_2b_lut[GGML_CUDA_MAX_DEVICES] = {nullptr};
+static std::atomic<uint64_t *> g_odce8_2b_lut[GGML_CUDA_MAX_DEVICES];
 static std::mutex g_odce8_2b_lut_mtx;
+
+static inline bool odce8_stream_is_capturing(cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+    return hipStreamIsCapturing(stream, &cap_status) == hipSuccess &&
+           cap_status != hipStreamCaptureStatusNone;
+#else
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+           cap_status != cudaStreamCaptureStatusNone;
+#endif
+}
+
+static inline bool odce8_is_rdna4_dev(const ggml_backend_cuda_context & ctx) {
+#if defined(GGML_USE_HIP)
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    return GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc);
+#else
+    GGML_UNUSED(ctx);
+    return false;
+#endif
+}
 
 // =========================================================================
 // Iter 8 (Option 5): Bit-Exact Pre-Decoded int8 Hot-Weight VRAM Cache
@@ -197,19 +221,9 @@ static inline const Odce8I8CacheEntry * odce8_get_or_build_i8_cache(
     }
 
     // NEVER allocate during HIP/CUDA graph capture!
-#if defined(GGML_USE_HIP)
-    hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
-    if (hipStreamIsCapturing(ctx.stream(), &cap_status) == hipSuccess &&
-        cap_status != hipStreamCaptureStatusNone) {
+    if (odce8_stream_is_capturing(ctx.stream())) {
         return nullptr;
     }
-#else
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(ctx.stream(), &cap_status) == cudaSuccess &&
-        cap_status != cudaStreamCaptureStatusNone) {
-        return nullptr;
-    }
-#endif
 
     std::lock_guard<std::mutex> lock(g_odce8_cache_mtx);
     auto it = g_odce8_i8_cache[dev].find(t->data);
@@ -264,6 +278,8 @@ static inline const Odce8I8CacheEntry * odce8_get_or_build_i8_cache(
     k_odce8_predecode_3b_to_i8<<<(n_e8 + 255) / 256, 256, 0, ctx.stream()>>>(
         (const block_odce8_3b *) t->data, d_qs, d_ds, n_blocks);
     CUDA_CHECK(cudaGetLastError());
+    // Ensure pre-decoded cache is visible to all streams on this device before publishing
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
 
     Odce8I8CacheEntry entry;
     entry.qs        = d_qs;
@@ -394,17 +410,22 @@ static __global__ void k_init_odce8_2b_lut(uint64_t * __restrict__ lut) {
 
 static inline const uint64_t * odce8_get_2b_lut(ggml_backend_cuda_context & ctx) {
     const int dev = ctx.device;
-    if (g_odce8_2b_lut[dev] == nullptr) {
+    uint64_t * ptr = g_odce8_2b_lut[dev].load(std::memory_order_acquire);
+    if (ptr == nullptr) {
         std::lock_guard<std::mutex> lock(g_odce8_2b_lut_mtx);
-        if (g_odce8_2b_lut[dev] == nullptr) {
-            uint64_t * ptr = nullptr;
+        ptr = g_odce8_2b_lut[dev].load(std::memory_order_relaxed);
+        if (ptr == nullptr) {
             CUDA_CHECK(cudaMalloc(&ptr, 65536ULL * sizeof(uint64_t)));
             k_init_odce8_2b_lut<<<256, 256, 0, ctx.stream()>>>(ptr);
             CUDA_CHECK(cudaGetLastError());
-            g_odce8_2b_lut[dev] = ptr;
+            if (!odce8_stream_is_capturing(ctx.stream())) {
+                // Ensure LUT is fully initialized before any other stream reads it
+                CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            }
+            g_odce8_2b_lut[dev].store(ptr, std::memory_order_release);
         }
     }
-    return g_odce8_2b_lut[dev];
+    return ptr;
 }
 
 // Register-only 2-bit LUT dot product (multiply block scale by 0.5f!)
@@ -1034,16 +1055,6 @@ static __global__ void __launch_bounds__(128) k_f16_gemm_wmma_add(
 #else
     GGML_UNUSED_VARS(w, x, dst, M, K, T);
     NO_DEVICE_CODE;
-#endif
-}
-
-static inline bool odce8_is_rdna4_dev(const ggml_backend_cuda_context & ctx) {
-#if defined(GGML_USE_HIP)
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    return GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc);
-#else
-    GGML_UNUSED(ctx);
-    return false;
 #endif
 }
 
@@ -2493,16 +2504,6 @@ static __global__ void __launch_bounds__(128) k_odce8_moe_down_wmma(
 #endif
 }
 
-static inline bool odce8_use_rdna4_wmma(const ggml_backend_cuda_context & ctx) {
-#if defined(GGML_USE_HIP)
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    return GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc);
-#else
-    GGML_UNUSED(ctx);
-    return false;
-#endif
-}
-
 // Kernel D: Batched F32 M==1 Dot Product (targets shared expert gate 2048x1, T > 8)
 static __global__ void __launch_bounds__(128) k_f32_gemv_m1_batched(
         const float * __restrict__ w,
@@ -2646,7 +2647,7 @@ bool ggml_cuda_op_odce8_f32_gemm_wmma(
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst) {
-    if (!odce8_use_rdna4_wmma(ctx)) {
+    if (!odce8_is_rdna4_dev(ctx)) {
         return false;
     }
     const int K = (int) src0->ne[0];
@@ -2729,7 +2730,7 @@ bool ggml_cuda_op_odce8_f16_gemm_wmma(
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst) {
-    if (!odce8_use_rdna4_wmma(ctx)) {
+    if (!odce8_is_rdna4_dev(ctx)) {
         return false;
     }
     const int K = (int) src0->ne[0];
@@ -2748,7 +2749,7 @@ bool ggml_cuda_op_odce8_mul_mat_wmma(
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst) {
-    if (!odce8_use_rdna4_wmma(ctx)) {
+    if (!odce8_is_rdna4_dev(ctx)) {
         return false;
     }
     const int K = (int) src0->ne[0];
@@ -3058,12 +3059,13 @@ void ggml_cuda_op_odce8_moe_gate_up(ggml_backend_cuda_context & ctx, ggml_tensor
     ggml_cuda_pool_alloc<int32_t> b_tok(ctx.pool(), (size_t) KT);
     ggml_cuda_pool_alloc<int32_t> b_slot(ctx.pool(), (size_t) KT);
 
+    GGML_ASSERT(n_total <= 256);
     k_odce8_bucket_experts<<<1, 256, 0, stream>>>(
         (const int32_t *) ids->data, nullptr,
         exp_offsets.get(), nullptr, b_tok.get(), b_slot.get(), nullptr,
         n_total, K, T, id_stride, id_offset, 0, 0);
 
-    if (odce8_use_rdna4_wmma(ctx)) {
+    if (odce8_is_rdna4_dev(ctx)) {
         dim3 grid((I + 63) / 64, n_total, 2);
         dim3 block(128, 1, 1);
         if (odce8_use_wmma_i8()) {
@@ -3274,12 +3276,13 @@ void ggml_cuda_op_odce8_moe_down_accum(ggml_backend_cuda_context & ctx, ggml_ten
     ggml_cuda_pool_alloc<int32_t> b_slot(ctx.pool(), (size_t) KT);
     ggml_cuda_pool_alloc<float>   b_wt(ctx.pool(), (size_t) KT);
 
+    GGML_ASSERT(n_total <= 256);
     k_odce8_bucket_experts<<<1, 256, 0, stream>>>(
         (const int32_t *) ids->data, (const float *) weights->data,
         exp_offsets.get(), nullptr, b_tok.get(), b_slot.get(), b_wt.get(),
         n_total, K, T, id_stride, id_offset, wt_stride, wt_offset);
 
-    if (odce8_use_rdna4_wmma(ctx)) {
+    if (odce8_is_rdna4_dev(ctx)) {
         dim3 grid((H + 63) / 64, n_total, 1);
         dim3 block(128, 1, 1);
         if (odce8_use_wmma_i8()) {
