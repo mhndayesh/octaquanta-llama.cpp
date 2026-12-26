@@ -5,7 +5,7 @@
 > [!WARNING]
 > **Experimental:** OctaQuanta (`ODCE8`) is under active development. GGUF tensor layouts, kernel flags, and benchmarks may evolve.
 
-An **architecture-general** `llama.cpp` inference fork adding native **OctaQuanta (`ODCE8`)** 2-bit and 3-bit **E8 Voronoi lattice vector quantization** for **Dense and Mixture-of-Experts (MoE) LLMs**.
+An **architecture-general** `llama.cpp` inference fork adding native **OctaQuanta (`ODCE8`)** quantization — **Tier 1** 2-bit / 3-bit **E8 Voronoi lattice** (`GGML_TYPE_ODCE8_3B=44`, `2B=45`, `3B_128=46`) and **Tier 2** Gaussian-matched **QuIP# `E8P12`** (`47`) & **QTIP TCQ** (`48/49`, `2.5` & `3.0 bpw`) — for **Dense and Mixture-of-Experts (MoE) LLMs**.
 
 ### Available OctaQuanta Models
 
@@ -21,7 +21,7 @@ Instead of rounding each weight independently like standard scalar quantization,
 1. **Kronecker Randomized Hadamard Transform (`RHT`)** — a fast, matrix-free `O(d log d)` orthogonal rotation spreads outlier weights evenly across coordinates (supports any `m × 2^k` dim with `m ∈ {1, 3}`).
 2. **8D E8 Voronoi Lattice Packing (`ODCE8_3B` / `ODCE8_2B`)** — packs 8 rotated weights jointly onto nested `E8/8E8` (**3.03125 bpw**) or `E8/4E8` (**2.03125 bpw**) Voronoi lattice points with GPTQ error feedback.
 3. **Optional Low-Rank FP16 `H-SVD` Residual** — adds back the top singular directions (`y = RHT_inv(W_e8 @ RHT(x)) + A @ B @ x`) in a fused epilogue for sensitive dense projections.
-4. **Native Fused Execution (No Full-Weight Materialization)** — decodes directly in registers/WMMA with AMD ROCm/HIP (`gfx1201` INT8 WMMA + HIP Graphs), NVIDIA CUDA (portable `width=32` warp kernels), optional bit-exact `int8` hot-weight VRAM cache, and universal CPU fallback (`-ngl 0 --no-repack`).
+4. **Native Fused Execution (No Full-Weight Materialization)** — decodes directly in registers/WMMA with AMD ROCm/HIP (`gfx1201` INT8 WMMA + HIP Graphs, `S-004` tiered `lm_head`, `S-005` `Q4_G64` MTP draft head, async D2D `h_nextn` persistence, and per-`buft` multi-GPU `-sm layer` RHT signs), NVIDIA CUDA (portable `width=32` warp kernels), optional bit-exact `int8` hot-weight VRAM cache, and universal CPU fallback (`-ngl 0 --no-repack`).
 
 ### General Architecture Support
 Works generically for **any Dense or MoE model** in `llama.cpp`:
@@ -67,7 +67,7 @@ cmake --build build --config Release --target llama-server llama-cli llama-bench
 ./build/bin/llama-server -m <path/to/model.gguf> -ngl 99 -c 4096 --host 127.0.0.1 --port 8080
 ```
 
-First reference benchmarks (`Qwen4-35B-A3B` on a **single 16 GB RX 9070 XT**: `16/16` parity vs 2-GPU `UD-Q4_K_M`, up to **`99.93 t/s`** with native MTP(2)), full build instructions, runtime flags, and the GGML/GGUF developer specification are in **[docs/OCTAQUANTA.md](docs/OCTAQUANTA.md)**.
+Reference benchmarks (`Qwen4-35B-A3B` on a **single 16 GB RX 9070 XT**: Tier 1 `16/16` parity up to **`99.93 t/s`** MTP(2); Tier 2 `v4` up to **`100.40 t/s`** plain / **`112.05 t/s`** MTP(2) on `Mix`, and **`7.2318` WT2 PPL** on `QTIP-3.0` — just `+0.0257` vs official FP8), full build instructions, runtime flags, and the GGML/GGUF developer specification are in **[docs/OCTAQUANTA.md](docs/OCTAQUANTA.md)**.
 
 ---
 

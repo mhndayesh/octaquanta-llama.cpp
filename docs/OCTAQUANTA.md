@@ -109,7 +109,12 @@ Exact `wikitext-2-raw-v1` test split (`60 × 512` tokens, second-half `256..511`
 
 ### Notes & Recommendations
 
-- **INT8 dictionary advantage:** Keeping the embedding / `lm_head` dictionary in `INT8` (`OQ3_UltraSmall` `7.5750` PPL, `OQ3_Balanced` `7.5597` PPL) saves **`~0.28–0.30` PPL** over the `INT4` dictionary in `OQ3_Light` (`7.8506` PPL).
+- **Tier 2 (`v4`) variant selection (recommended):**
+  - **`qwen4_v4_e8p12_mtp25`** (`11.37 GiB` s1, 1× 16 GB GPU): Fastest plain decode (`100.40 t/s`) & smallest footprint (`106.63 t/s` MTP(2), `7.7112` WT2 PPL — beats old Tier 1 `OQ2_3_Compact` by `-0.38` PPL).
+  - **`qwen4_v4_mix_e8p12_qtip30`** (`13.09–13.36 GiB` s1, 1× 16 GB GPU): Best all-rounder (`112.05 t/s` MTP(2) with `Q5_K blk.40`, `7.4689` WT2 PPL with `S-004` tiered 32k head).
+  - **`qwen4_v4_qtip25`** (`13.25–13.51 GiB` s1, 1× 16 GB GPU): Best single-GPU WT2 PPL (`7.3402`, `+0.1341` vs FP8) and fastest prefill (`pp512=2210.29 t/s`).
+  - **`qwen4_v4_qtip30_mtp25`** (`15.12 GiB` s1, 2× 16 GB `-sm layer`): Near-lossless quality (**`7.2318`** WT2 PPL, `+0.0257` vs official FP8) at `77.36 t/s` `tg128`.
+- **INT8 dictionary advantage (Tier 1):** Keeping the embedding / `lm_head` dictionary in `INT8` (`OQ3_UltraSmall` `7.5750` PPL, `OQ3_Balanced` `7.5597` PPL) saves **`~0.28–0.30` PPL** over the `INT4` dictionary in `OQ3_Light` (`7.8506` PPL).
 - **Variant selection:** **`OQ3_HQ`** for best quality (`+4.7%` PPL vs `UD-Q4_K_M`, `92.9 t/s` GSM8K); **`OQ3_UltraSmall`** for best disk-size-to-quality ratio (`21.87 GiB`, `49/50` = `98.0%` GSM8K); **`OQ3_Balanced`** for balanced 3-bit quality/speed; **`OQ2_3_Compact`** for lowest active VRAM (`12.45 GB`) and highest single-GPU headroom (`99.93 t/s` MTP(2) peak).
 - **Thinking mode (`<think>`):** Quick smoke-verified on `OQ2_3_Compact` (`llama-server`, `enable_thinking=True`, `temp=0.0`, `max_tokens=1024`) — cleanly generated reasoning (`562` completion tokens, `finish_reason=stop`, `80.5 t/s`, `324/474` MTP(2) draft acceptance) and answered `$0.05` on the bat-and-ball test. Quantization calibration and primary benchmarks were run in non-thinking mode; long multi-thousand-token `<think>` chains are still lightly tested.
 
