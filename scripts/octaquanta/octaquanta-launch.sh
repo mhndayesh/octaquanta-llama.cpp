@@ -160,15 +160,25 @@ fi
 ARGS=(-m "$MODEL" -c "$CTX" --host 127.0.0.1 --port "$PORT")
 if [[ "$BACKEND" == "cpu" ]]; then
   ARGS+=(-ngl 0 --no-repack -t "$CPU_CORES")
+  echo "[OctaQuanta] Running CPU fallback (-ngl 0 --no-repack). Guide: docs/AGENT_SETUP.md"
+elif [[ "$BACKEND" == "metal" ]] || [[ "$BACKEND" == "sycl" ]] || [[ "$BACKEND" == "vulkan" ]]; then
+  ARGS+=(-ngl 0 --no-repack -t "$CPU_CORES")
+  echo "[OctaQuanta Note] Native ODCE8 GPU kernels in octaquanta-llama.cpp target AMD ROCm/HIP and NVIDIA CUDA."
+  echo "[OctaQuanta Note] For native Apple Silicon Metal or Intel Arc SYCL GPU speed, use https://github.com/mhndayesh/octaquanta-Strata (odce8-q4lite)."
+  echo "[OctaQuanta Note] Falling back to CPU (-ngl 0 --no-repack) here. Guide: docs/AGENT_SETUP.md"
 else
   ARGS+=(-ngl "$NGL" --flash-attn on)
-  export ODCE8_HOT_CACHE_MB=auto
-  if [[ "$MODEL" == *"OQ3_HQ"* ]] && [[ "$GPU_VRAM_GB" -le 16 ]] && [[ "$GPU_VRAM_GB" -gt 0 ]]; then
+  export ODCE8_HOT_CACHE_MB="${ODCE8_HOT_CACHE_MB:-auto}"
+  export ODCE8_TIERED_HEAD="${ODCE8_TIERED_HEAD:-32768}"
+  export ODCE8_MTP_HEAD_Q4="${ODCE8_MTP_HEAD_Q4:-1}"
+  if [[ ( "$MODEL" == *"OQ3_HQ"* || "$MODEL" == *"qtip30"* ) ]] && [[ "$GPU_VRAM_GB" -le 16 ]] && [[ "$GPU_VRAM_GB" -gt 0 ]]; then
     ARGS+=(-ctk q8_0 -ctv q8_0)
+    echo "[OctaQuanta Tip] 16 GB GPU with large variant: enabling -ctk/-ctv q8_0. For full speed on qtip30, use 2x GPU (-sm layer) or a Tier 2 13.1-13.5 GiB variant (mix/qtip25/e8p12)."
   fi
   if [[ "$MODEL" == *"Qwen4"* ]] && [[ "$NO_MTP" -eq 0 ]]; then
     ARGS+=(--spec-type draft-mtp --spec-draft-n-max 2)
   fi
+  echo "[OctaQuanta] Auto-optimizations: HOT_CACHE=${ODCE8_HOT_CACHE_MB}, TIERED_HEAD=${ODCE8_TIERED_HEAD} (S-004), MTP_HEAD_Q4=${ODCE8_MTP_HEAD_Q4} (S-005). Override any with =0. Guide: docs/AGENT_SETUP.md"
 fi
 
 echo "Binary  : ${SERVER_BIN:-<to-be-built>}"

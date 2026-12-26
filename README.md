@@ -67,7 +67,7 @@ cmake --build build --config Release --target llama-server llama-cli llama-bench
 ./build/bin/llama-server -m <path/to/model.gguf> -ngl 99 -c 4096 --host 127.0.0.1 --port 8080
 ```
 
-Reference benchmarks (`Qwen4-35B-A3B` on a **single 16 GB RX 9070 XT**: Tier 1 `16/16` parity up to **`99.93 t/s`** MTP(2); Tier 2 `v4` up to **`100.40 t/s`** plain / **`112.05 t/s`** MTP(2) on `Mix`, and **`7.2318` WT2 PPL** on `QTIP-3.0` — just `+0.0257` vs official FP8), full build instructions, runtime flags, and the GGML/GGUF developer specification are in **[docs/OCTAQUANTA.md](docs/OCTAQUANTA.md)**.
+Reference benchmarks (`Qwen4-35B-A3B` on a **single 16 GB RX 9070 XT**: Tier 1 `16/16` parity up to **`99.93 t/s`** MTP(2); Tier 2 `v4` up to **`100.40 t/s`** plain / **`112.05 t/s`** MTP(2) on `Mix`, and **`7.2318` WT2 PPL** on `QTIP-3.0` — just `+0.0257` vs official FP8), full build instructions, runtime flags, and the GGML/GGUF developer specification are in **[docs/OCTAQUANTA.md](docs/OCTAQUANTA.md)**. For a copy-paste AI agent setup prompt across AMD, NVIDIA, Intel, Apple Silicon, and CPU, see **[docs/AGENT_SETUP.md](docs/AGENT_SETUP.md)**.
 
 ---
 

@@ -10,6 +10,7 @@ It works generically across **Dense and Mixture-of-Experts (MoE)** LLM architect
 - **Strata Models (Hugging Face):** [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata)
 - **Pre-Quantized Models (Hugging Face Collection):** [`mhndayesh/octaquanta`](https://huggingface.co/collections/mhndayesh/octaquanta) *(one repository per base model holding all its OctaQuanta variants)*
 - **Quantization & GGUF Export Toolkit:** [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta) *(companion Python package — kept separate so this C/C++/HIP/CUDA fork stays lean and easy to rebase onto upstream `ggml-org/llama.cpp`)*
+- **AI Agent Setup Guide:** **[`docs/AGENT_SETUP.md`](AGENT_SETUP.md)** *(copy-paste prompt + cross-vendor decision tree for AMD, NVIDIA, Intel, Apple Silicon, and CPU)*
 - **Underlying Research & ODC Paper:** [`mhndayesh/AtomODM-on-demand-construct`](https://github.com/mhndayesh/AtomODM-on-demand-construct)
 
 ---
@@ -245,8 +246,8 @@ For **`OQ3_HQ`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0`.
 | --- | --- | --- |
 | `ODCE8_HOT_CACHE_MB` | `auto` | `auto`, `0` (disabled), or integer MiB. Bit-exact pre-decoded `int8` hot-weight VRAM cache (2.4 GiB WDDM safety margin, graph-capture safe, auto-invalidated on buffer free/tensor write). |
 | `ODCE8_HOT_CACHE_MODE` | `all` | `all` \| `dense` \| `moe` — controls which projections populate the `int8` hot-weight cache. |
-| `ODCE8_TIERED_HEAD` | `0` | Set `32768` for `S-004` 3-slice tiered `lm_head` (`INT8` hot + `Q4_G64` cold + `INT8` special tail; `1.65×` faster, `0.00` PPL loss). |
-| `ODCE8_MTP_HEAD_Q4` | `0` | Set `1` for `S-005` `Q4_G64` MTP draft head (`1.86×` faster draft head). |
+| `ODCE8_TIERED_HEAD` | **`32768`** | Auto-enabled `S-004` 3-slice tiered `lm_head` (`INT8` hot + `Q4_G64` cold + `INT8` special tail; `1.65×` faster, `0.00` PPL loss). Set `0` to disable. |
+| `ODCE8_MTP_HEAD_Q4` | **`1`** | Auto-enabled `S-005` `Q4_G64` MTP draft head (`1.86×` faster draft head). Set `0` to disable. |
 | `ODCE8_WMMA_I8` | `1` | Enables portable INT8 activation quantization + RDNA4 INT8 WMMA prefill (`0` uses FP16 WMMA). |
 | `ODCE8_MOE_MIN_WEIGHT` | `0.00` | Lossless by default (`0.00`). Opt-in MoE router weight pruning threshold. |
 | `ODCE8_MOE_MIN_K` | `1` | Minimum active experts kept when `ODCE8_MOE_MIN_WEIGHT > 0`. |

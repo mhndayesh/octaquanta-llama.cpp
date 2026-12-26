@@ -501,23 +501,32 @@ if ($resolved.Backend -eq "cpu") {
 } else {
     $serverArgs.Add("-ngl"); $serverArgs.Add([string]$GpuLayers)
     $serverArgs.Add("--flash-attn"); $serverArgs.Add("on")
-    $envVars["ODCE8_HOT_CACHE_MB"] = "auto"
+    $envVars["ODCE8_HOT_CACHE_MB"] = if ($env:ODCE8_HOT_CACHE_MB) { $env:ODCE8_HOT_CACHE_MB } else { "auto" }
+    $envVars["ODCE8_TIERED_HEAD"]  = if ($env:ODCE8_TIERED_HEAD)  { $env:ODCE8_TIERED_HEAD }  else { "32768" }
+    $envVars["ODCE8_MTP_HEAD_Q4"]  = if ($env:ODCE8_MTP_HEAD_Q4)  { $env:ODCE8_MTP_HEAD_Q4 }  else { "1" }
 
     if ($resolved.Backend -eq "rocm") {
         $amdDiscreteCount = @($hw.Gpus | Where-Object { $_.Vendor -eq "AMD" -and $_.VramGb -ge 4 }).Count
-        if ($amdDiscreteCount -gt 1) {
+        if ($amdDiscreteCount -gt 1 -and -not $env:HIP_VISIBLE_DEVICES) {
             $envVars["HIP_VISIBLE_DEVICES"] = "0"
+        }
+    } elseif ($resolved.Backend -eq "cuda") {
+        $nvDiscreteCount = @($hw.Gpus | Where-Object { $_.Vendor -eq "NVIDIA" -and $_.VramGb -ge 4 }).Count
+        if ($nvDiscreteCount -gt 1 -and -not $env:CUDA_VISIBLE_DEVICES) {
+            $envVars["CUDA_VISIBLE_DEVICES"] = "0"
         }
     }
 
-    if ($modelLeaf -match "OQ3_HQ" -and $resolved.Gpu -and $resolved.Gpu.VramGb -le 16.5) {
+    if ($modelLeaf -match "OQ3_HQ|qtip30" -and $resolved.Gpu -and $resolved.Gpu.VramGb -le 16.5) {
         $serverArgs.Add("-ctk"); $serverArgs.Add("q8_0")
         $serverArgs.Add("-ctv"); $serverArgs.Add("q8_0")
+        Write-Host "[OctaQuanta Tip] 16 GB GPU detected with ${modelLeaf}: enabling -ctk/-ctv q8_0. For full speed on qtip30, use 2x GPU (-sm layer) or a 13.1-13.5 GiB Tier 2 variant (mix/qtip25/e8p12)." -ForegroundColor Yellow
     }
     if ($modelLeaf -match "Qwen4" -and -not $NoMtp) {
         $serverArgs.Add("--spec-type"); $serverArgs.Add("draft-mtp")
         $serverArgs.Add("--spec-draft-n-max"); $serverArgs.Add("2")
     }
+    Write-Host "[OctaQuanta] Auto-optimizations: HOT_CACHE=auto, TIERED_HEAD=32768 (S-004), MTP_HEAD_Q4=1 (S-005). Override any with =0. Guide: docs/AGENT_SETUP.md" -ForegroundColor Cyan
 }
 
 Write-Host ""
