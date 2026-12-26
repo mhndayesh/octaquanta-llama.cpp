@@ -1,6 +1,6 @@
 # OctaQuanta (`ODCE8`) — Developer & User Guide
 
-**OctaQuanta** is an **architecture-general** `llama.cpp` inference fork implementing **ODCE8** — 2-bit (`E8/4E8`) and 3-bit (`E8/8E8`) **E8 Voronoi lattice vector quantization** with a matrix-free Kronecker Randomized Hadamard Transform (`RHT`) and optional low-rank FP16 `H-SVD` residuals.
+**OctaQuanta** is an **architecture-general** `llama.cpp` inference fork implementing **ODCE8** — Tier 1 2-bit (`E8/4E8`) and 3-bit (`E8/8E8`) **E8 Voronoi lattice vector quantization**, plus Tier 2 Gaussian-matched **QuIP# `E8P12`** (`2.0 bpw`) and **QTIP Trellis-Coded Quantization** (`2.5` & `3.0 bpw`), all paired with a matrix-free Kronecker Randomized Hadamard Transform (`RHT`) and optional low-rank FP16 `H-SVD` residuals.
 
 It works generically across **Dense and Mixture-of-Experts (MoE)** LLM architectures supported by `llama.cpp`, enabling large models to fit in significantly less VRAM with high accuracy and native fused GPU/CPU execution.
 
@@ -35,18 +35,22 @@ Standard scalar quantization rounds each weight individually. OctaQuanta jointly
 1. **Kronecker Randomized Hadamard Transform (`RHT`)**
    - Applies an orthogonal sign flip + fast Hadamard transform (`O(d log d)`, zero extra weight matrix) to spread outlier coordinates evenly across each weight block.
    - Supported dimensions: any positive integer `d = m × 2^k` where `m ∈ {1, 3}` (enforced consistently across forward and inverse transforms in both CPU and GPU backends).
-2. **8D E8 Voronoi Lattice Vector Quantization**
-   - **`ODCE8_3B` (`E8/8E8`, 3.03125 bpw):** packs 8 rotated weights into a 24-bit Voronoi code (`64` codes + 1 FP16 scale = `194 B` per `512`-weight block).
-   - **`ODCE8_2B` (`E8/4E8`, 2.03125 bpw):** packs 8 rotated weights into a 16-bit Voronoi code (`64` codes + 1 FP16 scale = `130 B` per `512`-weight block).
-   - **`ODCE8_3B_128` (`E8/8E8`, 3.125 bpw):** compact `128`-weight block (`50 B`) with fused 128-point inverse RHT on CPU decode (ideal for host-resident embedding / Engram tables).
+2. **8D Lattice & Trellis Vector Quantization**
+   - **Tier 1 (`E8` Voronoi):** `ODCE8_3B` (`44`, `3.03125 bpw`, `194 B/512 w`), `ODCE8_2B` (`45`, `2.03125 bpw`, `130 B/512 w`), and `ODCE8_3B_128` (`46`, `3.125 bpw`, `50 B/128 w` with fused 128-pt inverse RHT on CPU decode).
+   - **Tier 2 (Gaussian-Matched, `QK=256` with `fp16 D + 4× u8` per-64 sub-scales):**
+     - **`ODCE8_E8P12` (`47`, `2.0 bpw`, `70 B/256 w`):** Exact QuIP# `E8P12` (`65,536/65,536` unique points, `2 KiB` LDS bit-31 parity LUT).
+     - **`ODCE8_QTIP25` (`48`, `2.5 bpw`, `86 B/256 w`):** QTIP TCQ (`K=5`, `S=256` trellis, `256 B` Gaussian `int8` LUT + 4-op ALU hash).
+     - **`ODCE8_QTIP30` (`49`, `3.0 bpw`, `102 B/256 w`):** QTIP TCQ (`K=6`, `S=256` trellis, `256 B` Gaussian `int8` LUT + 4-op ALU hash).
 3. **Optional Low-Rank FP16 `H-SVD` Residual**
    - Sensitive dense projections can store compact low-rank factors `A` (`[r, out]`, `F16`) and `B` (`[in, r]`, `F16`).
    - Computed inside a fused epilogue: `y = RHT_inv(W_e8 @ RHT(x)) + A @ (B @ x)`.
-4. **Native Fused Execution (Zero Full-Weight Materialization)**
+4. **Native Fused Execution & Runtime Optimizations**
    - Weights stay compressed in VRAM and decode directly in registers/WMMA.
-   - On AMD RDNA4 (`gfx1201`), supports INT8 WMMA (`254 TOPS`) prefill, HIP Graphs, and an optional bit-exact pre-decoded `int8` hot-weight VRAM cache (`ODCE8_HOT_CACHE_MB=auto`).
-   - On NVIDIA CUDA, uses portable `width=32` warp primitives with full `F16`/`BF16`/`F32` conversion support.
-   - On CPU, runs universal `ggml_vec_dot_odce8_*_f32` kernels (`-ngl 0 --no-repack`).
+   - **Tier 2 decode/prefill:** Template-specialized zero-spill `RB=1` pre-quantized `Q8_G64` MoE decode (`E8P12 Dec1 154.2 → 92.8 µs`), portable `odce8_dp4a` + RDNA4 `WMMA_I8` prefill (`2.5–3.1×` `PF128`), and `NT=1..4` multi-token weight reuse for `lm_head` & MTP verification.
+   - **`S-004` Tiered `lm_head` (`ODCE8_TIERED_HEAD=32768`):** 3-slice `INT8` hot + `Q4_G64` cold + `INT8` special tail (`926 → 558 µs`, `1.65×` faster, `0.00` WT2 PPL loss).
+   - **`S-005` `Q4_G64` MTP Draft Head (`ODCE8_MTP_HEAD_Q4=1`):** `498.7 µs` (`1.86×` faster) paired with device-resident `pending_h` (`llama_copy_embeddings_nextn_row` async D2D copy, `Mix` `MTP n=2: 110.99 → 112.05 t/s`).
+   - **Multi-GPU `-sm layer` (`T-017`):** `odce8_rht_signs_by_buft` allocates one `I8` sign copy per unique device buffer type + CPU (matching `prism.hadamard.signs`), fixing cross-GPU logit corruption (`QTIP-3.0` 2× GPU PPL `285015.85 → 7.2318`, `tg128` `27.48 → 77.36 t/s`, **`2.82×`** faster).
+   - On NVIDIA CUDA, uses portable `width=32` warp primitives with full `F16`/`BF16`/`F32` conversion support; on CPU, runs universal `ggml_vec_dot_odce8_*_f32` kernels (`-ngl 0 --no-repack`).
 
 ---
 
@@ -87,6 +91,21 @@ Measured on **1× 16 GB AMD Radeon RX 9070 XT (`gfx1201`)** vs **2× RX 9070 XT 
 | **`OQ3_UltraSmall`** | **1** | `7.5750 ± 0.1673` | `+0.41` (`+5.8%`) | **`49/50` (`98.0%`)** | **`16/16`** (`0`) | `797.58` | `1361.64` | `63.24` | `70.56` |
 | **`OQ3_Light`** | **1** | `7.8506 ± 0.1746` | `+0.69` (`+9.6%`) | `48/50` (`96.0%`) | **`16/16`** (`0`) | `922.18` | `1570.21` | `66.38` | `63.08` |
 | Unsloth `UD-Q4_K_M` *(baseline)* | 2 | `7.1628 ± 0.1558` | `0.00` (`0.0%`) | `47/50` (`94.0%`) | `16/16` (`0`) | `742.69` | `1260.75` | `62.29–74.19` | — |
+
+### Tier 2 (`v4`) Benchmarks & WikiText-2 PPL (`Qwen4-35B-A3B`)
+
+Exact `wikitext-2-raw-v1` test split (`60 × 512` tokens, second-half `256..511`, `n=15,360` scored tokens) with `ODCE8_TIERED_HEAD=32768`, `ODCE8_MTP_HEAD_Q4=1` on RX 9070 XT (`gfx1201`):
+
+| Model | GPUs | Shard-1 (GiB) | WT2 PPL (`± SE`) | `ΔPPL` vs FP8 | `ΔPPL` vs Q4 | `pp512` (`t/s`) | `tg128` (`t/s`) | `MTP(2)` Dec (`Accept %`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| *Official `Qwen4-35B-A3B-FP8`* | 1 | `56.03` *(full)* | `7.2061 ± 0.1576` | `0.0000` | `+0.0433` | — | — | — |
+| *Unsloth `UD-Q4_K_M`* | 2 | `22.04` | `7.1628 ± 0.1558` | `-0.0433` | `0.0000` | `1260.75` | `62.29–74.19` | — |
+| **`qwen4_v4_qtip30_mtp25`** | 2 | `15.12` | **`7.2318 ± 0.1571`** | **`+0.0257`** (`+0.36%`) | **`+0.0690`** | `1782.46` | `77.36` | `48.69` (`26.8%`) |
+| **`qwen4_v4_qtip25`** (`Q5_K` / `mtp25`) | **1** | `13.51` / `13.25` | **`7.3402 ± 0.1602`** | `+0.1341` (`+1.86%`) | `+0.1774` | **`2210.29`** / `1844.15` | `96.55` / `94.56` | `100.17` (`57.9%`) / `91.78` |
+| **`qwen4_v4_mix_e8p12_qtip30`** (`Q5_K` / `mtp25`) | **1** | `13.36` / `13.09` | `7.4689 ± 0.1619` *(S-004)* | `+0.2628` (`+3.65%`) | `+0.3061` | `1962.34` / `1910.35` | `97.33` / `98.99` | **`112.05`** (`67.3%`) / `103.34` |
+| **`qwen4_v4_e8p12_mtp25`** | **1** | **`11.37`** | `7.7112 ± 0.1688` | `+0.5051` (`+7.01%`) | `+0.5484` | `1976.66` | **`100.40`** | `106.63` (`61.5%`) |
+
+*(Full `Q8_0` head on `Mix` scored `7.4785 ± 0.1624` — confirming `S-004` tiered 32k `lm_head` has zero PPL loss.)*
 
 ### Notes & Recommendations
 
@@ -221,6 +240,8 @@ For **`OQ3_HQ`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0`.
 | --- | --- | --- |
 | `ODCE8_HOT_CACHE_MB` | `auto` | `auto`, `0` (disabled), or integer MiB. Bit-exact pre-decoded `int8` hot-weight VRAM cache (2.4 GiB WDDM safety margin, graph-capture safe, auto-invalidated on buffer free/tensor write). |
 | `ODCE8_HOT_CACHE_MODE` | `all` | `all` \| `dense` \| `moe` — controls which projections populate the `int8` hot-weight cache. |
+| `ODCE8_TIERED_HEAD` | `0` | Set `32768` for `S-004` 3-slice tiered `lm_head` (`INT8` hot + `Q4_G64` cold + `INT8` special tail; `1.65×` faster, `0.00` PPL loss). |
+| `ODCE8_MTP_HEAD_Q4` | `0` | Set `1` for `S-005` `Q4_G64` MTP draft head (`1.86×` faster draft head). |
 | `ODCE8_WMMA_I8` | `1` | Enables portable INT8 activation quantization + RDNA4 INT8 WMMA prefill (`0` uses FP16 WMMA). |
 | `ODCE8_MOE_MIN_WEIGHT` | `0.00` | Lossless by default (`0.00`). Opt-in MoE router weight pruning threshold. |
 | `ODCE8_MOE_MIN_K` | `1` | Minimum active experts kept when `ODCE8_MOE_MIN_WEIGHT > 0`. |
@@ -239,6 +260,9 @@ For **`OQ3_HQ`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0`.
 | `GGML_TYPE_ODCE8_3B` | `44` | `512` | `194` | `3.03125` | `ggml_half d; uint8_t qs[192];` — 64× 24-bit `E8/8E8` Voronoi codes |
 | `GGML_TYPE_ODCE8_2B` | `45` | `512` | `130` | `2.03125` | `ggml_half d; uint8_t qs[128];` — 64× 16-bit `E8/4E8` Voronoi codes |
 | `GGML_TYPE_ODCE8_3B_128` | `46` | `128` | `50` | `3.125` | `ggml_half d; uint8_t qs[48];` — 16× 24-bit `E8/8E8` Voronoi codes (+ 128-pt `RHT_inv` on CPU decode) |
+| `GGML_TYPE_ODCE8_E8P12` | `47` | `256` | `70` | `2.1875` | `fp16 D; u8 sub[4]; u8 qs[64];` — QuIP# `E8P12` (`65,536` unique points, 2 KiB LDS LUT) |
+| `GGML_TYPE_ODCE8_QTIP25` | `48` | `256` | `86` | `2.6875` | `fp16 D; u8 sub[4]; u8 qs[80];` — QTIP TCQ `K=5` (`S=256` trellis, 256 B Gaussian LUT) |
+| `GGML_TYPE_ODCE8_QTIP30` | `49` | `256` | `102` | `3.1875` | `fp16 D; u8 sub[4]; u8 qs[96];` — QTIP TCQ `K=6` (`S=256` trellis, 256 B Gaussian LUT) |
 
 ### Custom GGML Ops (`ggml/include/ggml.h`)
 
@@ -269,7 +293,8 @@ Total delta vs upstream `ggml-org/llama.cpp` (`9c6a37d`): **~20 files** (core lo
 | Core types & ops | `ggml/include/ggml.h`, `ggml/src/ggml-common.h`, `ggml/src/ggml.c`, `ggml/src/ggml-quants.{h,c}` | `ODCE8_*` type IDs, block structs, refcounted Engram signs, CPU reference quant/dequant, op constructors with RHT-dim & contiguity checks |
 | CPU backend | `ggml/src/ggml-cpu/ggml-cpu.{c,cpp}`, `ggml/src/ggml-cpu/ops.{h,cpp}`, `ggml/src/ggml-cpu/quants.{h,c}` | `ggml_vec_dot_odce8_*_f32`, safe `GGML_OP_ADD` guard, atomic router config, CPU implementations of all 6 ops |
 | GPU backend (CUDA/HIP) | `ggml/src/ggml-cuda/odce8.{cuh,cu}`, `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/mm.cu`, `ggml/src/ggml-cuda/convert.cu` | E8/4E8 LUT, low-VGPR 3-bit dot, warp FWHT RHT, RDNA4 INT8/FP16 WMMA prefill, F16/BF16/F32 converters, lifetime-safe `int8` hot-weight cache |
-| General model & graph | `src/llama-model.{h,cpp}`, `src/llama-graph.cpp`, `src/models/qwen4exp.cpp` | Dynamic RHT sign & auto H-SVD / `weight_2b` loading, shared `build_moe_ffn` & LoRA-safe `build_lora_mm`, optional `qwen4exp` shared-expert RHT reuse |
+| General model & graph | `src/llama-model.{h,cpp}`, `src/llama-graph.cpp`, `src/models/qwen4exp.cpp` | Per-`buft` `odce8_rht_signs_by_buft` multi-GPU signs, auto H-SVD / `weight_2b` loading, shared `build_moe_ffn` & LoRA-safe `build_lora_mm`, `qwen4exp` shared-expert RHT reuse |
+| Device-resident MTP | `include/llama.h`, `src/llama-context.{h,cpp}`, `common/speculative.cpp` | `llama_copy_embeddings_nextn_row` async D2D `ggml_view_2d` copy + `ev_h_nextn_written` sync + `pending_in_dev` in `common_speculative_impl_draft_mtp` |
 
 ---
 
