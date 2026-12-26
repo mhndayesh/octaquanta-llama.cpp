@@ -49,7 +49,7 @@ Standard scalar quantization rounds each weight individually. OctaQuanta jointly
    - Weights stay compressed in VRAM and decode directly in registers/WMMA.
    - **Tier 2 decode/prefill:** Template-specialized zero-spill `RB=1` pre-quantized `Q8_G64` MoE decode (`E8P12 Dec1 154.2 → 92.8 µs`), portable `odce8_dp4a` + RDNA4 `WMMA_I8` prefill (`2.5–3.1×` `PF128`), and `NT=1..4` multi-token weight reuse for `lm_head` & MTP verification.
    - **`S-004` Tiered `lm_head` (`ODCE8_TIERED_HEAD=32768`):** 3-slice `INT8` hot + `Q4_G64` cold + `INT8` special tail (`926 → 558 µs`, `1.65×` faster, `0.00` WT2 PPL loss).
-   - **`S-005` `Q4_G64` MTP Draft Head (`ODCE8_MTP_HEAD_Q4=1`):** `498.7 µs` (`1.86×` faster) paired with device-resident `pending_h` (`llama_copy_embeddings_nextn_row` async D2D copy, `Mix` `MTP n=2: 110.99 → 112.05 t/s`).
+   - **`S-005` `Q4_G64` MTP Draft Head (`ODCE8_MTP_HEAD_Q4=1`):** `498.7 µs` (`1.86×` faster) paired with device-resident `pending_h` (`llama_copy_embeddings_nextn_row` async D2D copy, `Mix` `MTP(2): 109.3 t/s` live re-bench).
    - **Multi-GPU `-sm layer` (`T-017`):** `odce8_rht_signs_by_buft` allocates one `I8` sign copy per unique device buffer type + CPU (matching `prism.hadamard.signs`), fixing cross-GPU logit corruption (`QTIP-3.0` 2× GPU PPL `285015.85 → 7.2318`, `tg128` `27.48 → 77.36 t/s`, **`2.82×`** faster).
    - On NVIDIA CUDA, uses portable `width=32` warp primitives with full `F16`/`BF16`/`F32` conversion support; on CPU, runs universal `ggml_vec_dot_odce8_*_f32` kernels (`-ngl 0 --no-repack`).
 
@@ -69,55 +69,19 @@ No model-specific edits are required to run a new architecture with OctaQuanta w
 
 ## Reference Model Variants & Verified Benchmarks
 
-The first verified reference suite uses **`Qwen4-35B-A3B`** (40-layer hybrid MoE) packaged in 5 OctaQuanta variants (2 GGUF shards each; large Engram/PLE lookup table lives in host RAM/SSD while active model weights fit on a single 16 GB GPU).
+The published **`Qwen4-35B-A3B`** Tier 2 (`v4`) suite lives at [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) — 4 variants × 2 `blk.40` MTP flavors (`Q5_K` default for fastest MTP, `_mtp25` for `-283 MB` VRAM).
 
-| Variant | Total Size (GiB) | Layout |
-| --- | ---: | --- |
-| **`OQ2_3_Compact`** | `22.32` | Mixed 2-bit/3-bit experts (`~12.6 GiB` active GPU footprint) |
-| **`OQ3_UltraSmall`** | `21.87` | 3-bit experts + `ODCE8_3B_128` compressed CPU Engram/PLE table |
-| **`OQ3_Light`** | `24.68` | 3-bit experts + compact INT4-class dense/dict weights |
-| **`OQ3_Balanced`** | `25.15` | 3-bit experts + balanced dense weights |
-| **`OQ3_HQ`** | `33.87` | 3-bit experts + `Q8_0` dense projections (use `-ctk q8_0 -ctv q8_0` on 16 GB GPUs) |
+![Qwen4-35B-A3B Quality vs Size](assets/bench_quality_vs_size.png)
 
-Measured on **1× 16 GB AMD Radeon RX 9070 XT (`gfx1201`)** vs **2× RX 9070 XT Unsloth `UD-Q4_K_M` (`-sm layer`)**.
-- **WikiText-2 Perplexity:** `llama-perplexity`, `-c 512 --chunks 60` (`30,720` tokens)
-- **GSM8K (`50q`):** greedy `temp=0.0`, `enable_thinking=False` (`MTP(2)` enabled for OctaQuanta)
-- **16-Prompt Smoke Suite:** 8 Python live unit tests, 4 Math, 2 Logic, 2 SQL/JSON (`temp=0.0`, `enable_thinking=False`)
+![octaquanta-llama.cpp Speed Benchmarks](assets/bench_llamacpp_speed.png)
 
-| Model | GPUs | WT2 PPL | `ΔPPL` vs Q4 | `GSM8K (50q)` | 16-Prompt *(loops)* | `pp128` (`t/s`) | `pp512` (`t/s`) | `tg128` (`t/s`) | `MTP(2)` Dec (`t/s`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`OQ2_3_Compact`** (`ODCE8_HOT_CACHE_MB=auto`) | **1** | `8.0946 ± 0.1797` | `+0.93` (`+13.0%`) | `45/50` (`90.0%`) | **`16/16`** (`0`) | `1039.93–1047.66` | `1722.45–1723.88` | `71.92–72.28` | **`99.93`** |
-| **`OQ3_HQ`** (`ODCE8_HOT_CACHE_MB=auto`, `-ctk/-ctv q8_0`) | **1** | **`7.5018 ± 0.1653`** | **`+0.34` (`+4.7%`)** | `46/50` (`92.0%`) | **`16/16`** (`0`) | **`1241.29`** | `1606.29–1957.39` | **`82.30–85.63`** | **`81.16`** |
-| **`OQ3_Balanced`** | **1** | `7.5597 ± 0.1668` | `+0.40` (`+5.5%`) | `47/50` (`94.0%`) | **`16/16`** (`0`) | `918.41` | `1569.47` | `65.09` | `74.38` |
-| **`OQ3_UltraSmall`** | **1** | `7.5750 ± 0.1673` | `+0.41` (`+5.8%`) | **`49/50` (`98.0%`)** | **`16/16`** (`0`) | `797.58` | `1361.64` | `63.24` | `70.56` |
-| **`OQ3_Light`** | **1** | `7.8506 ± 0.1746` | `+0.69` (`+9.6%`) | `48/50` (`96.0%`) | **`16/16`** (`0`) | `922.18` | `1570.21` | `66.38` | `63.08` |
-| Unsloth `UD-Q4_K_M` *(baseline)* | 2 | `7.1628 ± 0.1558` | `0.00` (`0.0%`) | `47/50` (`94.0%`) | `16/16` (`0`) | `742.69` | `1260.75` | `62.29–74.19` | — |
+### Quick Variant Picker
+- **`qwen4_v4_e8p12` (`12.49 GB` / `12.21 GB` `_mtp25` s1, 1× 16 GB):** Smallest & fastest plain decode (`100.5–101.0 t/s`, `101.8 t/s` MTP).
+- **`qwen4_v4_mix_e8p12_qtip30` (`14.34 GB` / `14.06 GB` `_mtp25` s1, 1× 16 GB):** Best all-rounder (**`109.3 t/s`** `MTP(2)` `Q5_K`, `72.0%` accept, `7.469` WT2 PPL).
+- **`qwen4_v4_qtip25` (`14.51 GB` / `14.22 GB` `_mtp25` s1, 1× 16 GB):** Best single-GPU perplexity (`7.340` WT2 PPL, `+1.86%` vs FP8).
+- **`qwen4_v4_qtip30` (`16.52 GB` / `16.24 GB` `_mtp25` s1, 2× 16 GB `-sm layer`):** Near-FP8 quality (**`7.232`** WT2 PPL, **`+0.36%`** vs FP8; `75.8 t/s` plain; Windows multi-GPU HIP Graph replay auto-disabled for clean output).
 
-### Tier 2 (`v4`) Benchmarks & WikiText-2 PPL (`Qwen4-35B-A3B`)
-
-Exact `wikitext-2-raw-v1` test split (`60 × 512` tokens, second-half `256..511`, `n=15,360` scored tokens) with `ODCE8_TIERED_HEAD=32768`, `ODCE8_MTP_HEAD_Q4=1` on RX 9070 XT (`gfx1201`):
-
-| Model | GPUs | Shard-1 (GiB) | WT2 PPL (`± SE`) | `ΔPPL` vs FP8 | `ΔPPL` vs Q4 | `pp512` (`t/s`) | `tg128` (`t/s`) | `MTP(2)` Dec (`Accept %`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| *Official `Qwen4-35B-A3B-FP8`* | 1 | `56.03` *(full)* | `7.2061 ± 0.1576` | `0.0000` | `+0.0433` | — | — | — |
-| *Unsloth `UD-Q4_K_M`* | 2 | `22.04` | `7.1628 ± 0.1558` | `-0.0433` | `0.0000` | `1260.75` | `62.29–74.19` | — |
-| **`qwen4_v4_qtip30_mtp25`** | 2 | `15.12` | **`7.2318 ± 0.1571`** | **`+0.0257`** (`+0.36%`) | **`+0.0690`** | `1782.46` | `77.36` | `48.69` (`26.8%`) |
-| **`qwen4_v4_qtip25`** (`Q5_K` / `mtp25`) | **1** | `13.51` / `13.25` | **`7.3402 ± 0.1602`** | `+0.1341` (`+1.86%`) | `+0.1774` | **`2210.29`** / `1844.15` | `96.55` / `94.56` | `100.17` (`57.9%`) / `91.78` |
-| **`qwen4_v4_mix_e8p12_qtip30`** (`Q5_K` / `mtp25`) | **1** | `13.36` / `13.09` | `7.4689 ± 0.1619` *(S-004)* | `+0.2628` (`+3.65%`) | `+0.3061` | `1962.34` / `1910.35` | `97.33` / `98.99` | **`112.05`** (`67.3%`) / `103.34` |
-| **`qwen4_v4_e8p12_mtp25`** | **1** | **`11.37`** | `7.7112 ± 0.1688` | `+0.5051` (`+7.01%`) | `+0.5484` | `1976.66` | **`100.40`** | `106.63` (`61.5%`) |
-
-*(Full `Q8_0` head on `Mix` scored `7.4785 ± 0.1624` — confirming `S-004` tiered 32k `lm_head` has zero PPL loss.)*
-
-### Notes & Recommendations
-
-- **Tier 2 (`v4`) variant selection (recommended):**
-  - **`qwen4_v4_e8p12_mtp25`** (`11.37 GiB` s1, 1× 16 GB GPU): Fastest plain decode (`100.40 t/s`) & smallest footprint (`106.63 t/s` MTP(2), `7.7112` WT2 PPL — beats old Tier 1 `OQ2_3_Compact` by `-0.38` PPL).
-  - **`qwen4_v4_mix_e8p12_qtip30`** (`13.09–13.36 GiB` s1, 1× 16 GB GPU): Best all-rounder (`112.05 t/s` MTP(2) with `Q5_K blk.40`, `7.4689` WT2 PPL with `S-004` tiered 32k head).
-  - **`qwen4_v4_qtip25`** (`13.25–13.51 GiB` s1, 1× 16 GB GPU): Best single-GPU WT2 PPL (`7.3402`, `+0.1341` vs FP8) and fastest prefill (`pp512=2210.29 t/s`).
-  - **`qwen4_v4_qtip30_mtp25`** (`15.12 GiB` s1, 2× 16 GB `-sm layer`): Near-lossless quality (**`7.2318`** WT2 PPL, `+0.0257` vs official FP8) at `77.36 t/s` `tg128`.
-- **INT8 dictionary advantage (Tier 1):** Keeping the embedding / `lm_head` dictionary in `INT8` (`OQ3_UltraSmall` `7.5750` PPL, `OQ3_Balanced` `7.5597` PPL) saves **`~0.28–0.30` PPL** over the `INT4` dictionary in `OQ3_Light` (`7.8506` PPL).
-- **Variant selection:** **`OQ3_HQ`** for best quality (`+4.7%` PPL vs `UD-Q4_K_M`, `92.9 t/s` GSM8K); **`OQ3_UltraSmall`** for best disk-size-to-quality ratio (`21.87 GiB`, `49/50` = `98.0%` GSM8K); **`OQ3_Balanced`** for balanced 3-bit quality/speed; **`OQ2_3_Compact`** for lowest active VRAM (`12.45 GB`) and highest single-GPU headroom (`99.93 t/s` MTP(2) peak).
-- **Thinking mode (`<think>`):** Quick smoke-verified on `OQ2_3_Compact` (`llama-server`, `enable_thinking=True`, `temp=0.0`, `max_tokens=1024`) — cleanly generated reasoning (`562` completion tokens, `finish_reason=stop`, `80.5 t/s`, `324/474` MTP(2) draft acceptance) and answered `$0.05` on the bat-and-ball test. Quantization calibration and primary benchmarks were run in non-thinking mode; long multi-thousand-token `<think>` chains are still lightly tested.
+- **Multi-GPU safety (`T-017` / `T-019`):** `odce8_rht_signs_by_buft` allocates one sign copy per device buffer type, and Windows ROCm multi-GPU HIP Graph replay is auto-disabled (`ODCE8_FORCE_MULTIGPU_GRAPHS=1` to override).
 
 > Stock `llama.cpp` builds and unmodified GUIs (such as stock LM Studio) do not recognize `GGML_TYPE_ODCE8_*` tensor types yet. Use `llama-server`, `llama-cli`, or `llama-bench` built from this fork.
 
@@ -134,7 +98,7 @@ No compiler required on Windows — grab the latest prerelease from **[GitHub Re
 
 1. Extract the zip anywhere.
 2. Double-click **`Start-OctaQuanta-Chat.bat`**.
-3. The launcher detects your CPU, RAM, and GPU, picks the best backend, lets you choose a local `.gguf` or download any `Qwen4-35B-A3B` variant from Hugging Face (`curl.exe -L -C -` with resume), applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `MTP(2)`, and `-ctk/-ctv q8_0` for `OQ3_HQ` on `<= 16.5 GiB` GPUs), waits for `/health`, and opens `http://127.0.0.1:8080` in your browser.
+3. The launcher detects your CPU, RAM, and GPU, picks the best backend, lets you choose a local `.gguf` or download any `Qwen4-35B-A3B` Tier 2 (`v4`) variant from Hugging Face (`curl.exe -L -C -` with resume), applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `MTP(2)`, and `-ctk/-ctv q8_0` for `qwen4_v4_qtip30` on `<= 16.5 GiB` GPUs), waits for `/health`, and opens `http://127.0.0.1:8080` in your browser.
 
 For source builds (NVIDIA CUDA, older AMD `gfx*` arches, or Linux/macOS):
 - **Windows:** `scripts\octaquanta\octaquanta-build.ps1` (auto-detects VS2022/2019, CMake, Ninja, `nvcc`, or ROCm SDK)
@@ -228,7 +192,7 @@ Run with `-ngl 0 --no-repack`.
 ```
 
 For models that include native MTP layers (e.g., `Qwen4-35B-A3B`), add `--spec-type draft-mtp --spec-draft-n-max 2`.
-For **`OQ3_HQ`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0`.
+For **`qwen4_v4_qtip30`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0` (or `-sm layer` across 2× 16 GB GPUs).
 
 ### `llama-cli` & `llama-bench`
 

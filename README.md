@@ -13,8 +13,12 @@ All published model repositories live in the **[`mhndayesh/octaquanta`](https://
 
 | Base Model | Type | Format | OctaQuanta Variants | Hugging Face Repo |
 | --- | --- | --- | --- | --- |
-| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | GGUF (`llama.cpp`) | 5 variants (`OQ2_3_Compact` 22 GiB → `OQ3_HQ` 34 GiB, 1× 16 GB GPU) | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) |
-| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | Strata (`.strata v1.1`) | 5 variants + shared PLE & MTP *(pairs with [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata))* | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) |
+| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | GGUF (`llama.cpp`) | 4 Tier 2 (`v4`) variants × 2 MTP flavors (`Q5_K blk.40` & `_mtp25`) | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) |
+| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | Strata (`.strata v1.1`) | 4 Tier 2 (`v4`) `.strata` variants + shared PLE & MTP *(pairs with [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata))* | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) |
+
+![Qwen4-35B-A3B Quality vs Size](docs/assets/bench_quality_vs_size.png)
+
+![octaquanta-llama.cpp Speed Benchmarks](docs/assets/bench_llamacpp_speed.png)
 
 ### What It Does & How It Works
 Instead of rounding each weight independently like standard scalar quantization, OctaQuanta quantizes weights in **8-dimensional lattice groups**:
@@ -42,7 +46,7 @@ No compiler needed on Windows: download a zip from **[GitHub Releases (`v0.1.0-e
 - **`octaquanta-llama-v0.1.0-win-x64-rocm-gfx1201.zip`** — AMD Radeon RX 9070 / 9070 XT (`gfx1201`) + built-in CPU (AVX2) fallback
 - **`octaquanta-llama-v0.1.0-win-x64-cpu-avx2.zip`** — Universal x86-64 CPU (AVX2)
 
-The launcher automatically detects your CPU, RAM, and GPU, selects the best backend (`rocm` / `cuda` / `cpu`), lets you pick a local `.gguf` or download any `Qwen4-35B-A3B` variant directly from Hugging Face, applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `MTP(2)`, and `-ctk/-ctv q8_0` for `OQ3_HQ` on 16 GB GPUs), starts `llama-server`, and opens the Web Chat UI in your browser.
+The launcher automatically detects your CPU, RAM, and GPU, selects the best backend (`rocm` / `cuda` / `cpu`), lets you pick a local `.gguf` or download any `Qwen4-35B-A3B` Tier 2 (`v4`) variant directly from Hugging Face, applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `MTP(2)`, and `-ctk/-ctv q8_0` for `qwen4_v4_qtip30` on 16 GB GPUs), starts `llama-server`, and opens the Web Chat UI in your browser.
 
 On Linux/macOS (or to build from source on Windows for NVIDIA CUDA / other AMD GPUs), use the auto-detect scripts in `scripts/octaquanta/`:
 
@@ -67,7 +71,7 @@ cmake --build build --config Release --target llama-server llama-cli llama-bench
 ./build/bin/llama-server -m <path/to/model.gguf> -ngl 99 -c 4096 --host 127.0.0.1 --port 8080
 ```
 
-Reference benchmarks (`Qwen4-35B-A3B` on a **single 16 GB RX 9070 XT**: Tier 1 `16/16` parity up to **`99.93 t/s`** MTP(2); Tier 2 `v4` up to **`100.40 t/s`** plain / **`112.05 t/s`** MTP(2) on `Mix`, and **`7.2318` WT2 PPL** on `QTIP-3.0` — just `+0.0257` vs official FP8), full build instructions, runtime flags, and the GGML/GGUF developer specification are in **[docs/OCTAQUANTA.md](docs/OCTAQUANTA.md)**. For a copy-paste AI agent setup prompt across AMD, NVIDIA, Intel, Apple Silicon, and CPU, see **[docs/AGENT_SETUP.md](docs/AGENT_SETUP.md)**.
+Reference benchmarks (`Qwen4-35B-A3B` Tier 2 `v4` vs. official BF16 & FP8, zero manual `ODCE8_*` env vars; automatic Windows ROCm multi-GPU HIP Graph safety), full build instructions, runtime flags, and the GGML/GGUF developer specification are in **[docs/OCTAQUANTA.md](docs/OCTAQUANTA.md)**. For a copy-paste AI agent setup prompt across AMD, NVIDIA, Intel, Apple Silicon, and CPU, see **[docs/AGENT_SETUP.md](docs/AGENT_SETUP.md)**.
 
 ---
 

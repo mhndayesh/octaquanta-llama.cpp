@@ -154,3 +154,9 @@ AGENTS.local.md
 /.agents/
 /.dsh/
 .pi/SYSTEM.md
+
+# OctaQuanta weights & compiled kernel caches
+*.strata
+*.hsaco
+*.ptx
+*.safetensors
