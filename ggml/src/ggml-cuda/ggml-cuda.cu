@@ -3115,6 +3115,16 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     if (graph->instances.empty()) {
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+        // Windows ROCm multi-GPU HIP Graph replay causes cross-device ordering corruption / token duplication.
+        static const bool force_mgpu_graphs = ggml_cuda_env_int("ODCE8_FORCE_MULTIGPU_GRAPHS", 0) == 1;
+        if (!force_mgpu_graphs && ggml_cuda_info().device_count > 1) {
+            if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("%s: disabling HIP graphs on multi-GPU Windows ROCm\n", __func__);
+            }
+            graph->disable_due_to_gpu_arch = true;
+        }
+#endif
         if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
