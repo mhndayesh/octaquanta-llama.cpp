@@ -102,12 +102,12 @@ $HF_VARIANTS = @(
 )
 
 function Get-AmdGfxArch([string]$GpuName) {
-    if ($GpuName -match "9070") { return "gfx1201" }
+    if ($GpuName -match "9070|R9700") { return "gfx1201" }
     if ($GpuName -match "9060") { return "gfx1200" }
-    if ($GpuName -match "7900") { return "gfx1100" }
+    if ($GpuName -match "7900|W7900|W7800") { return "gfx1100" }
     if ($GpuName -match "7800|7700") { return "gfx1101" }
     if ($GpuName -match "7600") { return "gfx1102" }
-    if ($GpuName -match "6950|6900|6800") { return "gfx1030" }
+    if ($GpuName -match "6950|6900|6800|W6800") { return "gfx1030" }
     if ($GpuName -match "6750|6700") { return "gfx1031" }
     if ($GpuName -match "6650|6600") { return "gfx1032" }
     if ($GpuName -match "890M|880M|8060S|8050S") { return "gfx1151" }
@@ -277,7 +277,12 @@ function Find-BackendServer([string]$Name) {
 
 function Get-SourceBuildGfxArch([string]$ServerExe) {
     # Source builds live at <build>\bin\llama-server.exe with CMakeCache.txt at <build>\CMakeCache.txt
+    # Bundled multi-arch releases may ship rocm-targets.txt next to llama-server.exe
     $binDir   = Split-Path -Parent $ServerExe
+    $manifest = Join-Path $binDir "rocm-targets.txt"
+    if (Test-Path $manifest) {
+        return (Get-Content $manifest -Raw -ErrorAction SilentlyContinue).Trim()
+    }
     $buildDir = Split-Path -Parent $binDir
     $cache    = Join-Path $buildDir "CMakeCache.txt"
     if (-not (Test-Path $cache)) { return "" }
@@ -311,14 +316,6 @@ function Resolve-OctaQuantaBinary([object]$Hw, [string]$Requested) {
         }
     }
 
-    if ($amdGfx1201.Count -gt 0 -and $rocmExe) {
-        return [PSCustomObject]@{
-            Backend = "rocm"
-            Exe     = $rocmExe
-            Gpu     = $amdGfx1201[0]
-            Note    = "Matched AMD RDNA4 (gfx1201) with ROCm binary"
-        }
-    }
     if ($amdAny.Count -gt 0 -and $rocmExe) {
         $builtTargets = Get-SourceBuildGfxArch $rocmExe
         if ($builtTargets) {
@@ -328,10 +325,18 @@ function Resolve-OctaQuantaBinary([object]$Hw, [string]$Requested) {
                         Backend = "rocm"
                         Exe     = $rocmExe
                         Gpu     = $g
-                        Note    = "Matched AMD $($g.GfxArch) with source-built ROCm binary"
+                        Note    = "Matched AMD $($g.GfxArch) with ROCm binary ($builtTargets)"
                     }
                 }
             }
+        }
+    }
+    if ($amdGfx1201.Count -gt 0 -and $rocmExe) {
+        return [PSCustomObject]@{
+            Backend = "rocm"
+            Exe     = $rocmExe
+            Gpu     = $amdGfx1201[0]
+            Note    = "Matched AMD RDNA4 (gfx1201) with ROCm binary"
         }
     }
     if ($nvAny.Count -gt 0 -and $cudaExe) {

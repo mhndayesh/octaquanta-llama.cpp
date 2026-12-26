@@ -7,6 +7,7 @@ param(
     [ValidateSet("auto", "rocm", "cuda", "cpu")]
     [string]$Backend = "auto",
     [string]$GfxArch = "",
+    [switch]$FatBuild,
     [int]$Jobs = 0,
     [switch]$DryRun
 )
@@ -58,9 +59,17 @@ if (-not $ninja) { throw "ninja.exe not found. Install Ninja or VS CMake tools."
 if (-not $vcvars) { throw "vcvars64.bat not found. Install Visual Studio 2019/2022 C++ Build Tools." }
 
 $rocmRoot = $null
-foreach ($candidate in @($env:ROCM_PATH, $env:HIP_PATH, "C:\projects\Strata\.rocm-win\Lib\site-packages\_rocm_sdk_devel")) {
+$rocmCandidates = @($env:ROCM_PATH, $env:HIP_PATH)
+$pyCmd = Get-Command python -ErrorAction SilentlyContinue
+if ($pyCmd) {
+    $pyRoot = Split-Path -Parent (Split-Path -Parent $pyCmd.Source)
+    $rocmCandidates += (Join-Path $pyRoot "Lib\site-packages\_rocm_sdk_devel")
+}
+$rocmCandidates += (Join-Path $RepoRoot "..\Strata\.rocm-win\Lib\site-packages\_rocm_sdk_devel")
+$rocmCandidates += (Join-Path $RepoRoot "..\..\ODC - OCTAQUANTA\Strata\.rocm-win\Lib\site-packages\_rocm_sdk_devel")
+foreach ($candidate in $rocmCandidates) {
     if ($candidate -and (Test-Path (Join-Path $candidate "lib\llvm\bin\clang++.exe"))) {
-        $rocmRoot = $candidate
+        $rocmRoot = (Resolve-Path $candidate).Path
         break
     }
 }
@@ -89,20 +98,24 @@ switch ($Backend) {
     "rocm" {
         if (-not $rocmRoot) { throw "ROCm SDK not found. Set ROCM_PATH or HIP_PATH." }
         if (-not $GfxArch) {
-            $vcs = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "AMD|Radeon" })
-            $gName = if ($vcs.Count -gt 0) { [string]$vcs[0].Name } else { "" }
-            if ($gName -match "9070") { $GfxArch = "gfx1201" }
-            elseif ($gName -match "9060") { $GfxArch = "gfx1200" }
-            elseif ($gName -match "7900") { $GfxArch = "gfx1100" }
-            elseif ($gName -match "7800|7700") { $GfxArch = "gfx1101" }
-            elseif ($gName -match "7600") { $GfxArch = "gfx1102" }
-            elseif ($gName -match "6950|6900|6800") { $GfxArch = "gfx1030" }
-            elseif ($gName -match "6750|6700") { $GfxArch = "gfx1031" }
-            elseif ($gName -match "6650|6600") { $GfxArch = "gfx1032" }
-            elseif ($gName -match "890M|880M|8060S|8050S") { $GfxArch = "gfx1151" }
-            elseif ($gName -match "780M|760M|740M") { $GfxArch = "gfx1103" }
-            else {
-                throw "Could not auto-detect ROCm gfx target for GPU '$gName'. Re-run with -GfxArch <gfxXXXX>."
+            if ($FatBuild) {
+                $GfxArch = "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1151;gfx1200;gfx1201"
+            } else {
+                $vcs = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "AMD|Radeon" })
+                $gName = if ($vcs.Count -gt 0) { [string]$vcs[0].Name } else { "" }
+                if ($gName -match "9070|R9700") { $GfxArch = "gfx1201" }
+                elseif ($gName -match "9060") { $GfxArch = "gfx1200" }
+                elseif ($gName -match "7900|W7900|W7800") { $GfxArch = "gfx1100" }
+                elseif ($gName -match "7800|7700") { $GfxArch = "gfx1101" }
+                elseif ($gName -match "7600") { $GfxArch = "gfx1102" }
+                elseif ($gName -match "6950|6900|6800|W6800") { $GfxArch = "gfx1030" }
+                elseif ($gName -match "6750|6700") { $GfxArch = "gfx1031" }
+                elseif ($gName -match "6650|6600") { $GfxArch = "gfx1032" }
+                elseif ($gName -match "890M|880M|8060S|8050S") { $GfxArch = "gfx1151" }
+                elseif ($gName -match "780M|760M|740M") { $GfxArch = "gfx1103" }
+                else {
+                    throw "Could not auto-detect ROCm gfx target for GPU '$gName'. Re-run with -GfxArch <gfxXXXX> or -FatBuild."
+                }
             }
         }
         $buildDir = Join-Path $RepoRoot "build-hip-win-rel"
