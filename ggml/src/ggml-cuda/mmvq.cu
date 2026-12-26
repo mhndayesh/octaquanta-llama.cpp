@@ -316,6 +316,20 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
 
 // Host function: returns the max batch size for the current arch+type at runtime.
 int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+    // ODCE8 types do not have MMVQ kernels; return 0 so MUL_MAT_ID uses the per-expert
+    // ggml_cuda_mul_mat fallback instead of aborting inside ggml_cuda_mul_mat_vec_q.
+    switch (type) {
+        case GGML_TYPE_ODCE8_3B:
+        case GGML_TYPE_ODCE8_2B:
+        case GGML_TYPE_ODCE8_3B_128:
+        case GGML_TYPE_ODCE8_E8P12:
+        case GGML_TYPE_ODCE8_QTIP25:
+        case GGML_TYPE_ODCE8_QTIP30:
+            return 0;
+        default:
+            break;
+    }
+
     // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         cc = ggml_cuda_highest_compiled_arch(cc);
@@ -352,6 +366,17 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     if (!ggml_is_quantized(type)) {
         return false;
+    }
+    switch (type) {
+        case GGML_TYPE_ODCE8_3B:
+        case GGML_TYPE_ODCE8_2B:
+        case GGML_TYPE_ODCE8_3B_128:
+        case GGML_TYPE_ODCE8_E8P12:
+        case GGML_TYPE_ODCE8_QTIP25:
+        case GGML_TYPE_ODCE8_QTIP30:
+            return false;
+        default:
+            break;
     }
     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
