@@ -176,20 +176,22 @@ function Get-OctaQuantaHardware {
 
     $gpus = New-Object System.Collections.Generic.List[object]
 
-    # 1. Probe NVIDIA via nvidia-smi (most accurate VRAM)
+    # 1. Probe NVIDIA via nvidia-smi (most accurate VRAM + exact CUDA device index)
     $nvSmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
     if ($nvSmi) {
         try {
-            $nvOut = & $nvSmi.Source --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null
+            $nvOut = & $nvSmi.Source --query-gpu=index,name,memory.total --format=csv,noheader,nounits 2>$null
             foreach ($line in @($nvOut)) {
-                if ($line -and $line -match "^([^,]+),\s*(\d+)") {
-                    $gName = $Matches[1].Trim()
-                    $gGb   = [math]::Round([double]$Matches[2] / 1024.0, 2)
+                if ($line -and $line -match "^\s*(\d+),\s*([^,]+),\s*(\d+)") {
+                    $gIdx  = [int]$Matches[1]
+                    $gName = $Matches[2].Trim()
+                    $gGb   = [math]::Round([double]$Matches[3] / 1024.0, 2)
                     $gpus.Add([PSCustomObject]@{
-                        Vendor  = "NVIDIA"
-                        Name    = $gName
-                        VramGb  = $gGb
-                        GfxArch = ""
+                        Vendor      = "NVIDIA"
+                        Name        = $gName
+                        VramGb      = $gGb
+                        GfxArch     = ""
+                        DeviceIndex = $gIdx
                     })
                 }
             }
@@ -198,6 +200,9 @@ function Get-OctaQuantaHardware {
 
     # 2. Probe Win32_VideoController + 64-bit registry VRAM
     $vramMap = Get-RegistryVramMap
+    $amdIdx = 0
+    $nvIdx = 0
+    $otherIdx = 0
     try {
         $vcs = @(Get-CimInstance Win32_VideoController -ErrorAction Stop)
         foreach ($vc in $vcs) {
@@ -222,12 +227,18 @@ function Get-OctaQuantaHardware {
                 $vramGb = [math]::Round([uint64]$vc.AdapterRAM / 1GB, 2)
             }
 
+            $devIdx = 0
+            if ($vendor -eq "AMD") { $devIdx = $amdIdx; $amdIdx++ }
+            elseif ($vendor -eq "NVIDIA") { $devIdx = $nvIdx; $nvIdx++ }
+            else { $devIdx = $otherIdx; $otherIdx++ }
+
             $gfx = if ($vendor -eq "AMD") { Get-AmdGfxArch $name } else { "" }
             $gpus.Add([PSCustomObject]@{
-                Vendor  = $vendor
-                Name    = $name
-                VramGb  = $vramGb
-                GfxArch = $gfx
+                Vendor      = $vendor
+                Name        = $name
+                VramGb      = $vramGb
+                GfxArch     = $gfx
+                DeviceIndex = $devIdx
             })
         }
     } catch { }
@@ -572,24 +583,38 @@ if ($resolved.Backend -eq "cpu") {
 
     $isLargeModel = ($modelLeaf -match "OQ3_HQ" -or ($modelLeaf -match "qtip30" -and $modelLeaf -notmatch "mix_e8p12_qtip30"))
     $gpuVramGb = if ($resolved.Gpu) { [double]$resolved.Gpu.VramGb } else { 0.0 }
-    $discreteCount = 0
+    $vendorGpus = @()
+    $eligibleGpus = @()
     $visEnvName = ""
     if ($resolved.Backend -eq "rocm") {
-        $discreteCount = @($hw.Gpus | Where-Object { $_.Vendor -eq "AMD" -and $_.VramGb -ge 4 }).Count
+        $vendorGpus = @($hw.Gpus | Where-Object { $_.Vendor -eq "AMD" })
+        $tgtPath = Join-Path (Split-Path -Parent $resolved.Exe) "rocm-targets.txt"
+        $builtTargets = @()
+        if (Test-Path $tgtPath) {
+            $builtTargets = @((Get-Content $tgtPath -Raw) -split "[\s,;]+" | Where-Object { $_ -ne "" })
+        }
+        $eligibleGpus = @($vendorGpus | Where-Object {
+            $_.VramGb -ge 4 -and ($builtTargets.Count -eq 0 -or ($_.GfxArch -and ($builtTargets -contains $_.GfxArch)))
+        })
         $visEnvName = "HIP_VISIBLE_DEVICES"
     } elseif ($resolved.Backend -eq "cuda") {
-        $discreteCount = @($hw.Gpus | Where-Object { $_.Vendor -eq "NVIDIA" -and $_.VramGb -ge 4 }).Count
+        $vendorGpus = @($hw.Gpus | Where-Object { $_.Vendor -eq "NVIDIA" })
+        $eligibleGpus = @($vendorGpus | Where-Object { $_.VramGb -ge 4 })
         $visEnvName = "CUDA_VISIBLE_DEVICES"
     }
+    $discreteCount = @($eligibleGpus).Count
 
     $useMultiGpuLayer = $false
     if ($discreteCount -ge 2 -and $visEnvName -and -not [Environment]::GetEnvironmentVariable($visEnvName)) {
         if ($isLargeModel -and $gpuVramGb -le 16.5) {
             $useMultiGpuLayer = $true
             $serverArgs.Add("-sm"); $serverArgs.Add("layer")
-            Write-Host ("[OctaQuanta] Multi-GPU ({0}x {1:N1} GB) detected with {2}: enabling -sm layer across both GPUs." -f $discreteCount, $gpuVramGb, $modelLeaf) -ForegroundColor Cyan
+            if ($eligibleGpus.Count -lt $vendorGpus.Count) {
+                $envVars[$visEnvName] = ($eligibleGpus | ForEach-Object { [string]$_.DeviceIndex }) -join ","
+            }
+            Write-Host ("[OctaQuanta] Multi-GPU ({0}x {1:N1} GB) detected with {2}: enabling -sm layer across compatible GPUs." -f $discreteCount, $gpuVramGb, $modelLeaf) -ForegroundColor Cyan
         } else {
-            $envVars[$visEnvName] = "0"
+            $envVars[$visEnvName] = if ($resolved.Gpu) { [string]$resolved.Gpu.DeviceIndex } else { "0" }
         }
     }
 

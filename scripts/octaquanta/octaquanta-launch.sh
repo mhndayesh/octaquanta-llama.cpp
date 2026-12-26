@@ -78,10 +78,16 @@ else
   fi
   if [[ "$DETECTED_BACKEND" != "cuda" ]] && command -v rocminfo >/dev/null 2>&1; then
     ROCM_ARCHES="$(rocminfo 2>/dev/null | awk '
-      /Device Type:/ { in_gpu = ($0 ~ /GPU/) }
-      in_gpu && /Name:[[:space:]]*gfx[0-9a-z]+/ {
-        for (i = 1; i <= NF; i++) if ($i ~ /^gfx[0-9a-z]+$/) { print $i; break }
-        in_gpu = 0
+      /^\*+[[:space:]]*$/ || /^Agent[[:space:]]+[0-9]+/ {
+        if (is_gpu && arch != "") print arch
+        is_gpu = 0; arch = ""
+      }
+      /Device Type:/ { is_gpu = ($0 ~ /GPU/) }
+      /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ {
+        for (i = 1; i <= NF; i++) if ($i ~ /^gfx[0-9a-z]+$/) { arch = $i; break }
+      }
+      END {
+        if (is_gpu && arch != "") print arch
       }' || true)"
     if [[ -n "$ROCM_ARCHES" ]]; then
       # Prefer discrete / non-gfx1036 arches over low-VRAM integrated GPU agents
@@ -125,12 +131,17 @@ if [[ "$DETECT_ONLY" -eq 1 ]]; then
 fi
 
 SERVER_BIN=""
-for cand in \
-  "${ROOT_DIR}/bin/${BACKEND}/llama-server" \
-  "${ROOT_DIR}/build-${BACKEND}/bin/llama-server" \
-  "${ROOT_DIR}"/build-hip-*/bin/llama-server \
-  "${ROOT_DIR}/build/bin/llama-server"
-do
+CANDS=(
+  "${ROOT_DIR}/bin/${BACKEND}/llama-server"
+  "${ROOT_DIR}/build-${BACKEND}/bin/llama-server"
+)
+if [[ "$BACKEND" == "rocm" ]]; then
+  for hc in "${ROOT_DIR}"/build-hip-*/bin/llama-server; do
+    [[ -e "$hc" ]] && CANDS+=("$hc")
+  done
+fi
+CANDS+=("${ROOT_DIR}/build/bin/llama-server")
+for cand in "${CANDS[@]}"; do
   if [[ -x "$cand" ]]; then
     if [[ "$BACKEND" == "rocm" ]] && [[ -n "$GFX_ARCH" ]]; then
       TGT_FILE="$(dirname "$cand")/rocm-targets.txt"
@@ -227,11 +238,22 @@ else
   if [[ "$MODEL_LC" == *"oq3_hq"* ]] || ( [[ "$MODEL_LC" == *"qtip30"* ]] && [[ "$MODEL_LC" != *"mix_e8p12_qtip30"* ]] ); then
     IS_LARGE=1
   fi
+  VIS_ENV_VAL=""
+  if [[ "$BACKEND" == "rocm" ]]; then
+    VIS_ENV_VAL="${HIP_VISIBLE_DEVICES:-}"
+  elif [[ "$BACKEND" == "cuda" ]]; then
+    VIS_ENV_VAL="${CUDA_VISIBLE_DEVICES:-}"
+  fi
+  if [[ -n "$VIS_ENV_VAL" ]]; then
+    VIS_COUNT="$(printf '%s' "$VIS_ENV_VAL" | tr ',' '\n' | grep -c '[^[:space:]]' || true)"
+  else
+    VIS_COUNT="$GPU_COUNT"
+  fi
   USE_MULTI_LAYER=0
-  if [[ "$IS_LARGE" -eq 1 ]] && [[ "$GPU_COUNT" -ge 2 ]] && [[ "$GPU_VRAM_GB" -le 16 ]] && [[ "$GPU_VRAM_GB" -gt 0 ]]; then
+  if [[ "$IS_LARGE" -eq 1 ]] && [[ "$VIS_COUNT" -ge 2 ]] && [[ "$GPU_VRAM_GB" -le 16 ]] && [[ "$GPU_VRAM_GB" -gt 0 ]]; then
     ARGS+=(-sm layer)
     USE_MULTI_LAYER=1
-    echo "[OctaQuanta] Multi-GPU (${GPU_COUNT}x ${GPU_VRAM_GB} GB) detected with large variant: enabling -sm layer."
+    echo "[OctaQuanta] Multi-GPU (${VIS_COUNT}x ${GPU_VRAM_GB} GB) detected with large variant: enabling -sm layer."
   elif [[ "$USE_MULTI_LAYER" -eq 0 ]] && [[ "$GPU_VRAM_GB" -gt 0 ]] && [[ "$GPU_VRAM_GB" -le 13 ]] && [[ "$MODEL_LC" == *"qwen4"* ]]; then
     ARGS+=(-ctk q8_0 -ctv q8_0)
     echo "[OctaQuanta Tip] ${GPU_VRAM_GB} GB GPU detected: enabling -ctk/-ctv q8_0 to save VRAM. Recommended variant: e8p12_mtp25."
