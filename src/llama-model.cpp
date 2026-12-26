@@ -2590,26 +2590,59 @@ void llama_model_base::load_tensors_hadamard() {
 }
 
 ggml_tensor * llama_model::add_odce8_rht_signs(const std::string & name, const int8_t * sdata, int64_t d) {
-    ggml_backend_buffer_type_t buft = pimpl->dev_layer.empty()
-        ? ggml_backend_cpu_buffer_type()
-        : pimpl->dev_layer.at(0).buft_list->front().second;
-    ggml_init_params params = {
-        /*.mem_size   =*/ ggml_tensor_overhead(),
-        /*.mem_buffer =*/ nullptr,
-        /*.no_alloc   =*/ true,
+    // Allocate one copy per unique device buffer type (matches prism.hadamard.signs) so multi-GPU
+    // layer-split (-sm layer) reads local device-resident RHT signs without cross-GPU corruption.
+    std::vector<ggml_backend_buffer_type_t> bufts;
+    auto add_unique = [&](ggml_backend_buffer_type_t b) {
+        if (!b) return;
+        for (auto existing : bufts) {
+            if (existing == b) return;
+        }
+        bufts.push_back(b);
     };
-    ggml_context_ptr sctx { ggml_init(params) };
-    ggml_tensor * s = ggml_new_tensor_1d(sctx.get(), GGML_TYPE_I8, d);
-    ggml_set_name(s, name.c_str());
-    ggml_backend_buffer_ptr sbuf { ggml_backend_alloc_ctx_tensors_from_buft(sctx.get(), buft) };
-    GGML_ASSERT(sbuf != nullptr);
-    ggml_backend_buffer_set_usage(sbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-    ggml_backend_tensor_set(s, sdata, 0, (size_t) d * sizeof(int8_t));
-    std::vector<ggml_backend_buffer_ptr> sbufs;
-    sbufs.emplace_back(std::move(sbuf));
-    pimpl->ctxs_bufs.emplace_back(std::move(sctx), std::move(sbufs));
-    odce8_rht_signs[d] = s;
-    return s;
+    for (const auto & dl : pimpl->dev_layer) {
+        if (dl.buft_list && !dl.buft_list->empty()) {
+            add_unique(dl.buft_list->front().second);
+        }
+    }
+    add_unique(ggml_backend_cpu_buffer_type());
+
+    ggml_tensor * first = nullptr;
+    for (ggml_backend_buffer_type_t buft : bufts) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr sctx { ggml_init(params) };
+        ggml_tensor * s = ggml_new_tensor_1d(sctx.get(), GGML_TYPE_I8, d);
+        ggml_set_name(s, name.c_str());
+        ggml_backend_buffer_ptr sbuf { ggml_backend_alloc_ctx_tensors_from_buft(sctx.get(), buft) };
+        GGML_ASSERT(sbuf != nullptr);
+        ggml_backend_buffer_set_usage(sbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(s, sdata, 0, (size_t) d * sizeof(int8_t));
+        std::vector<ggml_backend_buffer_ptr> sbufs;
+        sbufs.emplace_back(std::move(sbuf));
+        pimpl->ctxs_bufs.emplace_back(std::move(sctx), std::move(sbufs));
+        odce8_rht_signs_by_buft[{d, buft}] = s;
+        if (!first) {
+            first = s;
+        }
+    }
+    odce8_rht_signs[d] = first;
+    return first;
+}
+
+ggml_tensor * llama_model::get_odce8_rht_signs(int64_t d, const ggml_tensor * ref_w) const {
+    if (ref_w && ref_w->buffer) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(ref_w->buffer);
+        auto it_b = odce8_rht_signs_by_buft.find({d, buft});
+        if (it_b != odce8_rht_signs_by_buft.end()) {
+            return it_b->second;
+        }
+    }
+    auto it = odce8_rht_signs.find(d);
+    return it != odce8_rht_signs.end() ? it->second : nullptr;
 }
 
 void llama_model_base::load_tensors_odce8(llama_model_loader & ml) {

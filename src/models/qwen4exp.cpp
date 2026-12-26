@@ -1599,10 +1599,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
                t == GGML_TYPE_ODCE8_E8P12 || t == GGML_TYPE_ODCE8_QTIP25 || t == GGML_TYPE_ODCE8_QTIP30;
     };
     if (model.layers[il].ffn_gate_exps && is_odce8_wt(model.layers[il].ffn_gate_exps->type) &&
-            model.odce8_rht_signs.count(cur->ne[0]) && model.odce8_rht_signs.count(model.layers[il].ffn_gate_exps->ne[1]) &&
+            model.get_odce8_rht_signs(cur->ne[0], model.layers[il].ffn_gate_exps) != nullptr &&
+            model.get_odce8_rht_signs(model.layers[il].ffn_gate_exps->ne[1], model.layers[il].ffn_gate_exps) != nullptr &&
             loras->empty()) {
         ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
-        shared_cur_rot = ggml_odce8_rht(ctx0, cur_c, model.odce8_rht_signs.at(cur->ne[0]), 0);
+        shared_cur_rot = ggml_odce8_rht(ctx0, cur_c, model.get_odce8_rht_signs(cur->ne[0], model.layers[il].ffn_gate_exps), 0);
     }
     moe_out = build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1627,8 +1628,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             // Reuse shared_cur_rot when no LoRA adapters are active (saves 80 RHT(2048) launches/token)
             const int64_t H = cur->ne[0];
             const int64_t I = model.layers[il].ffn_gate_shexp->ne[1];
-            ggml_tensor * s_H = model.odce8_rht_signs.at(H);
-            ggml_tensor * s_I = model.odce8_rht_signs.at(I);
+            ggml_tensor * s_H = model.get_odce8_rht_signs(H, model.layers[il].ffn_gate_shexp);
+            ggml_tensor * s_I = model.get_odce8_rht_signs(I, model.layers[il].ffn_gate_shexp);
             ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
             auto run_odce8_fused = [&](ggml_tensor * w, ggml_tensor * x_rot, ggml_tensor * x, ggml_tensor * s_out) {
                 ggml_tensor * y_rot = ggml_mul_mat(ctx0, w, x_rot);

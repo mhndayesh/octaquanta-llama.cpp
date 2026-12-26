@@ -536,6 +536,7 @@ static inline const uint64_t * odce8_get_2b_lut(ggml_backend_cuda_context & ctx)
         std::lock_guard<std::mutex> lock(g_odce8_2b_lut_mtx);
         ptr = g_odce8_2b_lut[dev].load(std::memory_order_relaxed);
         if (ptr == nullptr) {
+            ggml_cuda_set_device(dev);
             CUDA_CHECK(cudaMalloc(&ptr, 65536ULL * sizeof(uint64_t)));
             k_init_odce8_2b_lut<<<256, 256, 0, ctx.stream()>>>(ptr);
             CUDA_CHECK(cudaGetLastError());
@@ -812,6 +813,7 @@ static const uint32_t * odce8_get_e8p12_tab(ggml_backend_cuda_context & ctx) {
         h_tab[2 * i] = w0 | ((uint32_t) (par & 1u) << 31);
         h_tab[2 * i + 1] = w1;
     }
+    ggml_cuda_set_device(dev);
     uint32_t * d_tab = nullptr;
     CUDA_CHECK(cudaMalloc(&d_tab, 2048));
     CUDA_CHECK(cudaMemcpy(d_tab, h_tab, 2048, cudaMemcpyHostToDevice));
@@ -985,6 +987,7 @@ static const uint32_t * odce8_get_e8p12_tab_cur() {
         uint32_t w0=0,w1=0; std::memcpy(&w0,cands[i].v,4); std::memcpy(&w1,cands[i].v+4,4);
         h_tab[2*i] = w0 | ((uint32_t)(par&1u)<<31); h_tab[2*i+1] = w1;
     }
+    ggml_cuda_set_device(dev);
     uint32_t * d_tab = nullptr;
     CUDA_CHECK(cudaMalloc(&d_tab, 2048));
     CUDA_CHECK(cudaMemcpy(d_tab, h_tab, 2048, cudaMemcpyHostToDevice));

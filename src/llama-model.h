@@ -1012,10 +1012,12 @@ struct llama_model {
 
     // ODC-E8 metadata tensors
     std::unordered_map<int64_t, struct ggml_tensor *> odce8_rht_signs;
+    std::map<std::pair<int64_t, ggml_backend_buffer_type_t>, struct ggml_tensor *> odce8_rht_signs_by_buft;
     std::unordered_map<const struct ggml_tensor *, std::pair<struct ggml_tensor *, struct ggml_tensor *>> odce8_hsvd;
     std::unordered_map<const struct ggml_tensor *, struct ggml_tensor *> odce8_exps_2b;
     bool odce8_acquired_engram_signs = false;
     struct ggml_tensor * add_odce8_rht_signs(const std::string & name, const int8_t * sdata, int64_t d);
+    struct ggml_tensor * get_odce8_rht_signs(int64_t d, const struct ggml_tensor * ref_w = nullptr) const;
 
     // list of devices used in this model
     std::vector<llama_device> devices;
