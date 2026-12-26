@@ -325,6 +325,7 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
         case GGML_TYPE_ODCE8_E8P12:
         case GGML_TYPE_ODCE8_QTIP25:
         case GGML_TYPE_ODCE8_QTIP30:
+        case GGML_TYPE_ODCE8_S4K:
             return 0;
         default:
             break;
@@ -374,6 +375,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
         case GGML_TYPE_ODCE8_E8P12:
         case GGML_TYPE_ODCE8_QTIP25:
         case GGML_TYPE_ODCE8_QTIP30:
+        case GGML_TYPE_ODCE8_S4K:
             return false;
         default:
             break;

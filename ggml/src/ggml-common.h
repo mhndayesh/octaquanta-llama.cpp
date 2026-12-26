@@ -365,6 +365,13 @@ typedef struct {
 } block_odce8_qtip30;
 static_assert(sizeof(block_odce8_qtip30) == 102, "wrong odce8_qtip30 block size/padding");
 
+typedef struct {
+    ggml_half d;
+    uint8_t sub[4];  // 4 x per-64 u8 sub-scales (eff = d * sub[g] / 255)
+    uint8_t qs[128]; // 256 x 4-bit unsigned q in [0..15], w = eff * (q - 7.5)
+} block_odce8_s4k;
+static_assert(sizeof(block_odce8_s4k) == 134, "wrong odce8_s4k block size/padding");
+
 //
 // Super-block quantization structures
 //

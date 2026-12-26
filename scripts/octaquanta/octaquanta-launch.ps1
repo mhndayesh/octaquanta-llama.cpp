@@ -92,6 +92,14 @@ $HF_VARIANTS = @(
         )
     },
     @{
+        Key    = "qwen4_v5_ultra"
+        Label  = "qwen4_v5_ultra                  (32.4 GB total, 20.9 GB s1) - 4-bit S4_K near-FP8 quality (24 GB+ / 2x 16 GB -sm layer)"
+        Shards = @(
+            "qwen4_v5_ultra/qwen4_v5_ultra-00001-of-00002.gguf",
+            "qwen4_v5_ultra/qwen4_v5_ultra-00002-of-00002.gguf"
+        )
+    },
+    @{
         Key    = "qwen4_v5_qtip30_mtp25"
         Label  = "qwen4_v5_qtip30_mtp25           (27.7 GB total, 16.2 GB s1) - QTIP-3.0 calibrated MTP (61.0 t/s 2x GPU, 63% accept)"
         Shards = @(
@@ -102,6 +110,11 @@ $HF_VARIANTS = @(
 )
 
 function Get-AmdGfxArch([string]$GpuName) {
+    if ($GpuName -match "MI355|MI350") { return "gfx950" }
+    if ($GpuName -match "MI325|MI300") { return "gfx942" }
+    if ($GpuName -match "MI250|MI210") { return "gfx90a" }
+    if ($GpuName -match "MI100") { return "gfx908" }
+    if ($GpuName -match "MI50|MI60|Radeon VII") { return "gfx906" }
     if ($GpuName -match "9070|R9700") { return "gfx1201" }
     if ($GpuName -match "9060") { return "gfx1200" }
     if ($GpuName -match "7900|W7900|W7800") { return "gfx1100" }
@@ -110,6 +123,8 @@ function Get-AmdGfxArch([string]$GpuName) {
     if ($GpuName -match "6950|6900|6800|W6800") { return "gfx1030" }
     if ($GpuName -match "6750|6700") { return "gfx1031" }
     if ($GpuName -match "6650|6600") { return "gfx1032" }
+    if ($GpuName -match "5700|5600") { return "gfx1010" }
+    if ($GpuName -match "5500") { return "gfx1012" }
     if ($GpuName -match "890M|880M|8060S|8050S") { return "gfx1151" }
     if ($GpuName -match "780M|760M|740M") { return "gfx1103" }
     return ""
@@ -477,7 +492,7 @@ function Select-ModelPath([string]$ExplicitModel) {
         $vGb = [double]$resolved.Gpu.VramGb
         $dCnt = @($hw.Gpus | Where-Object { $_.Vendor -eq $resolved.Gpu.Vendor -and $_.VramGb -ge 4 }).Count
         $rec = if ($vGb -ge 22.0 -or ($dCnt -ge 2 -and $vGb -ge 15.0)) {
-            "qwen4_v5_qtip30 / qwen4_v5_qtip30_mtp25 (best quality)"
+            "qwen4_v5_ultra / qwen4_v5_qtip30 (best quality on >=22 GB or 2x 16 GB)"
         } elseif ($vGb -ge 14.5) {
             "qwen4_v5_mix_e8p12_qtip30 or qwen4_v5_qtip25 (fits 1x 16 GB VRAM)"
         } else {
@@ -581,7 +596,7 @@ if ($resolved.Backend -eq "cpu") {
     $envVars["ODCE8_TIERED_HEAD"]  = if ($env:ODCE8_TIERED_HEAD)  { $env:ODCE8_TIERED_HEAD }  else { "32768" }
     $envVars["ODCE8_MTP_HEAD_Q4"]  = if ($env:ODCE8_MTP_HEAD_Q4)  { $env:ODCE8_MTP_HEAD_Q4 }  else { "1" }
 
-    $isLargeModel = ($modelLeaf -match "OQ3_HQ" -or ($modelLeaf -match "qtip30" -and $modelLeaf -notmatch "mix_e8p12_qtip30"))
+    $isLargeModel = ($modelLeaf -match "OQ3_HQ|ultra" -or ($modelLeaf -match "qtip30" -and $modelLeaf -notmatch "mix_e8p12_qtip30"))
     $gpuVramGb = if ($resolved.Gpu) { [double]$resolved.Gpu.VramGb } else { 0.0 }
     $vendorGpus = @()
     $eligibleGpus = @()

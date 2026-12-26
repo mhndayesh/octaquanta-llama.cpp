@@ -763,7 +763,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
 
     ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input);
     if (model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_3B || model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_2B ||
-        model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_E8P12 || model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_QTIP25 || model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_QTIP30) {
+        model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_E8P12 || model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_QTIP25 || model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_QTIP30 || model.layers[il].wqkv_gate->type == GGML_TYPE_ODCE8_S4K) {
         const int64_t head_v_dim  = hparams.ssm_d_state;
         const int64_t num_k_heads = hparams.ssm_n_group;
         const int64_t num_v_heads = hparams.ssm_dt_rank;
@@ -1563,7 +1563,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
     if (model.layers[il].ssm_out && (model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_3B || model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_2B ||
-        model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_E8P12 || model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_QTIP25 || model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_QTIP30)) {
+        model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_E8P12 || model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_QTIP25 || model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_QTIP30 || model.layers[il].ssm_out->type == GGML_TYPE_ODCE8_S4K)) {
         if (num_k_heads != num_v_heads) {
             const int64_t num_v_per_k = num_v_heads / num_k_heads;
             const int64_t n_tok = final_output->ne[1];
@@ -1596,7 +1596,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     ggml_tensor * shared_cur_rot = nullptr;
     auto is_odce8_wt = [](ggml_type t) {
         return t == GGML_TYPE_ODCE8_3B || t == GGML_TYPE_ODCE8_2B ||
-               t == GGML_TYPE_ODCE8_E8P12 || t == GGML_TYPE_ODCE8_QTIP25 || t == GGML_TYPE_ODCE8_QTIP30;
+               t == GGML_TYPE_ODCE8_E8P12 || t == GGML_TYPE_ODCE8_QTIP25 || t == GGML_TYPE_ODCE8_QTIP30 || t == GGML_TYPE_ODCE8_S4K;
     };
     if (model.layers[il].ffn_gate_exps && is_odce8_wt(model.layers[il].ffn_gate_exps->type) &&
             model.get_odce8_rht_signs(cur->ne[0], model.layers[il].ffn_gate_exps) != nullptr &&

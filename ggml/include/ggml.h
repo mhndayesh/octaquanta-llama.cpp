@@ -266,6 +266,7 @@ extern "C" {
         GGML_TYPE_ODCE8_E8P12  = 47, // QuIP# E8P12 2.0-bit Gaussian lattice (QK=256, 70 B)
         GGML_TYPE_ODCE8_QTIP25 = 48, // QTIP 2.5-bit Trellis-Coded Quantization (QK=256, 86 B)
         GGML_TYPE_ODCE8_QTIP30 = 49, // QTIP 3.0-bit Trellis-Coded Quantization (QK=256, 102 B)
+        GGML_TYPE_ODCE8_S4K    = 50, // Strata S4_K 4.0-bit rotated+GPTQ (QK=256, 134 B)
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };

@@ -480,7 +480,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     if (src0->type == GGML_TYPE_ODCE8_3B || src0->type == GGML_TYPE_ODCE8_2B ||
         src0->type == GGML_TYPE_ODCE8_E8P12 || src0->type == GGML_TYPE_ODCE8_QTIP25 ||
-        src0->type == GGML_TYPE_ODCE8_QTIP30) {
+        src0->type == GGML_TYPE_ODCE8_QTIP30 || src0->type == GGML_TYPE_ODCE8_S4K) {
         if (src1->ne[1] <= 8 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
             ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {

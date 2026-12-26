@@ -104,6 +104,20 @@ else
       fi
     fi
   fi
+  if [[ "$DETECTED_BACKEND" == "cpu" ]]; then
+    INTEL_GPU=""
+    if command -v sycl-ls >/dev/null 2>&1; then
+      INTEL_GPU="$(sycl-ls 2>/dev/null | grep -i 'Intel.*\(Arc\|Data Center\|GPU\)' | head -n1 || true)"
+    fi
+    if [[ -z "$INTEL_GPU" ]] && command -v lspci >/dev/null 2>&1; then
+      INTEL_GPU="$(lspci 2>/dev/null | grep -iE 'VGA|Display|3D' | grep -i 'Intel.*Arc' | head -n1 || true)"
+    fi
+    if [[ -n "$INTEL_GPU" ]]; then
+      DETECTED_BACKEND="sycl"
+      GPU_DESC="Intel Arc / XPU (${INTEL_GPU})"
+      GPU_COUNT=1
+    fi
+  fi
 fi
 
 if [[ "$BACKEND" == "auto" ]]; then
@@ -118,7 +132,7 @@ echo "GPU     : ${GPU_DESC} (${GPU_VRAM_GB} GB VRAM, count=${GPU_COUNT})"
 echo "Backend : ${BACKEND}"
 if [[ "$BACKEND" == "rocm" || "$BACKEND" == "cuda" ]]; then
   if [[ "$GPU_VRAM_GB" -ge 22 ]] || ( [[ "$GPU_COUNT" -ge 2 ]] && [[ "$GPU_VRAM_GB" -ge 15 ]] ); then
-    echo "Rec     : qwen4_v5_qtip30 / qwen4_v5_qtip30_mtp25 (best quality)"
+    echo "Rec     : qwen4_v5_ultra / qwen4_v5_qtip30 (best quality on >=22 GB or 2x 16 GB)"
   elif [[ "$GPU_VRAM_GB" -ge 15 ]]; then
     echo "Rec     : qwen4_v5_mix_e8p12_qtip30 or qwen4_v5_qtip25 (fits 1x 16 GB VRAM)"
   elif [[ "$GPU_VRAM_GB" -gt 0 ]]; then
@@ -198,7 +212,8 @@ if [[ -z "$MODEL" ]]; then
   echo "  [6] qwen4_v5_e8p12_mtp25            (23.7 GB total, 12.2 GB s1 - E8P12 calibrated MTP -283 MB VRAM)"
   echo "  [7] qwen4_v5_qtip25_mtp25           (25.7 GB total, 14.2 GB s1 - QTIP-2.5 calibrated MTP 97.6 t/s, 67% accept)"
   echo "  [8] qwen4_v5_qtip30_mtp25           (27.7 GB total, 16.2 GB s1 - QTIP-3.0 calibrated MTP 61.0 t/s 2x GPU, 63% accept)"
-  read -r -p "Choice [1-8]: " CHOICE
+  echo "  [9] qwen4_v5_ultra                  (32.4 GB total, 20.9 GB s1 - 4-bit S4_K near-FP8 quality, 24 GB+ / 2x 16 GB)"
+  read -r -p "Choice [1-9]: " CHOICE
   case "$CHOICE" in
     1) VAR="qwen4_v5_mix_e8p12_qtip30" ;;
     2) VAR="qwen4_v5_e8p12" ;;
@@ -208,6 +223,7 @@ if [[ -z "$MODEL" ]]; then
     6) VAR="qwen4_v5_e8p12_mtp25" ;;
     7) VAR="qwen4_v5_qtip25_mtp25" ;;
     8) VAR="qwen4_v5_qtip30_mtp25" ;;
+    9) VAR="qwen4_v5_ultra" ;;
     *) echo "Invalid choice" >&2; exit 1 ;;
   esac
   DEST="${MODELS_DIR}/${VAR}"
@@ -235,7 +251,7 @@ else
   export ODCE8_MTP_HEAD_Q4="${ODCE8_MTP_HEAD_Q4:-1}"
   MODEL_LC="$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]')"
   IS_LARGE=0
-  if [[ "$MODEL_LC" == *"oq3_hq"* ]] || ( [[ "$MODEL_LC" == *"qtip30"* ]] && [[ "$MODEL_LC" != *"mix_e8p12_qtip30"* ]] ); then
+  if [[ "$MODEL_LC" == *"oq3_hq"* || "$MODEL_LC" == *"ultra"* ]] || ( [[ "$MODEL_LC" == *"qtip30"* ]] && [[ "$MODEL_LC" != *"mix_e8p12_qtip30"* ]] ); then
     IS_LARGE=1
   fi
   VIS_ENV_VAL=""

@@ -3954,6 +3954,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_ODCE8_E8P12:
                     case GGML_TYPE_ODCE8_QTIP25:
                     case GGML_TYPE_ODCE8_QTIP30:
+                    case GGML_TYPE_ODCE8_S4K:
                         // MUL_MAT_ID is handled via ggml_cuda_mul_mat_id's per-expert ggml_cuda_mul_mat
                         // fallback (mmvq/mmq/mmq_few/mmf are disabled for ODCE8_*), and must return true
                         // here so llama_model_loader places MoE expert weights on GPU for fused ODCE8_MOE_* ops.

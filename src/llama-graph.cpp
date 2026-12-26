@@ -1918,7 +1918,7 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
 
 static inline bool is_odce8_weight_type(ggml_type t) {
     return t == GGML_TYPE_ODCE8_3B || t == GGML_TYPE_ODCE8_2B ||
-           t == GGML_TYPE_ODCE8_E8P12 || t == GGML_TYPE_ODCE8_QTIP25 || t == GGML_TYPE_ODCE8_QTIP30;
+           t == GGML_TYPE_ODCE8_E8P12 || t == GGML_TYPE_ODCE8_QTIP25 || t == GGML_TYPE_ODCE8_QTIP30 || t == GGML_TYPE_ODCE8_S4K;
 }
 
 ggml_tensor * llm_graph_context::build_lora_mm(

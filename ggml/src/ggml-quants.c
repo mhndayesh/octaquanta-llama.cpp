@@ -2989,6 +2989,30 @@ void dequantize_row_odce8_qtip30(const block_odce8_qtip30 * GGML_RESTRICT x, flo
     dequantize_row_odce8_qtip_impl((const uint8_t *) x, (int) sizeof(block_odce8_qtip30), 6, y, k);
 }
 
+void dequantize_row_odce8_s4k(const block_odce8_s4k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_ODCE8_SB == 0);
+    const int64_t nb = k / QK_ODCE8_SB;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float d = GGML_FP16_TO_FP32(x[b].d);
+        float * out = y + b * QK_ODCE8_SB;
+        for (int g = 0; g < 4; ++g) {
+            const float eff = d * ((float) x[b].sub[g] / 255.0f);
+            const uint8_t * qs = x[b].qs + g * 32;
+            float * og = out + g * 64;
+            for (int i = 0; i < 32; ++i) {
+                const uint8_t byte = qs[i];
+                og[2 * i]     = eff * ((float) (byte & 0x0Fu) - 7.5f);
+                og[2 * i + 1] = eff * ((float) ((byte >> 4) & 0x0Fu) - 7.5f);
+            }
+        }
+    }
+}
+
+void quantize_row_odce8_s4k_ref(const float * GGML_RESTRICT x, block_odce8_s4k * GGML_RESTRICT y, int64_t k) {
+    (void) x; (void) y; (void) k;
+    GGML_ABORT("quantize_row_odce8_s4k_ref not used (export packed S4_K directly)");
+}
+
 void quantize_row_odce8_e8p12_ref(const float * GGML_RESTRICT x, block_odce8_e8p12 * GGML_RESTRICT y, int64_t k) {
     (void) x; (void) y; (void) k;
     GGML_ABORT("quantize_row_odce8_e8p12_ref not used (export packed E8P12 directly)");
@@ -6241,6 +6265,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_ODCE8_QTIP30:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_odce8_qtip30, data, nb);
+            } break;
+        case GGML_TYPE_ODCE8_S4K:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_odce8_s4k, data, nb);
             } break;
         case GGML_TYPE_IQ1_S:
             {

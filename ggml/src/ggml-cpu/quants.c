@@ -1558,3 +1558,18 @@ void ggml_vec_dot_odce8_qtip30_f32(int n, float * GGML_RESTRICT s, size_t bs, co
     }
     *s = sumf;
 }
+
+void ggml_vec_dot_odce8_s4k_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    const int nb = n / QK_ODCE8_SB;
+    const block_odce8_s4k * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+    float tmp[QK_ODCE8_SB];
+    float sumf = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        dequantize_row_odce8_s4k(x + b, tmp, QK_ODCE8_SB);
+        const float * yb = y + (size_t) b * QK_ODCE8_SB;
+        for (int j = 0; j < QK_ODCE8_SB; ++j) sumf += tmp[j] * yb[j];
+    }
+    *s = sumf;
+}

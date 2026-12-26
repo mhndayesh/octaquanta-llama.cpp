@@ -830,6 +830,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_odce8_qtip30,
         .from_float_ref           = (ggml_from_float_t) quantize_row_odce8_qtip30_ref,
     },
+    [GGML_TYPE_ODCE8_S4K] = {
+        .type_name                = "odce8_s4k",
+        .blck_size                = QK_ODCE8_SB,
+        .type_size                = sizeof(block_odce8_s4k),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_odce8_s4k,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_odce8_s4k_ref,
+    },
     [GGML_TYPE_Q2_K] = {
         .type_name                = "q2_K",
         .blck_size                = QK_K,
@@ -6985,7 +6993,7 @@ struct ggml_tensor * ggml_odce8_rht_swiglu_rht(
 // ggml_odce8_moe_gate_up
 static inline bool ggml_is_odce8_weight_type_c(enum ggml_type t) {
     return t == GGML_TYPE_ODCE8_3B || t == GGML_TYPE_ODCE8_2B ||
-           t == GGML_TYPE_ODCE8_E8P12 || t == GGML_TYPE_ODCE8_QTIP25 || t == GGML_TYPE_ODCE8_QTIP30;
+           t == GGML_TYPE_ODCE8_E8P12 || t == GGML_TYPE_ODCE8_QTIP25 || t == GGML_TYPE_ODCE8_QTIP30 || t == GGML_TYPE_ODCE8_S4K;
 }
 
 struct ggml_tensor * ggml_odce8_moe_gate_up(

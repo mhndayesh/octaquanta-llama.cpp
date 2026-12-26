@@ -43,6 +43,7 @@ GGML_API void quantize_row_odce8_3b_128_ref(const float * GGML_RESTRICT x, block
 GGML_API void quantize_row_odce8_e8p12_ref (const float * GGML_RESTRICT x, block_odce8_e8p12  * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_odce8_qtip25_ref(const float * GGML_RESTRICT x, block_odce8_qtip25 * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_odce8_qtip30_ref(const float * GGML_RESTRICT x, block_odce8_qtip30 * GGML_RESTRICT y, int64_t k);
+GGML_API void quantize_row_odce8_s4k_ref   (const float * GGML_RESTRICT x, block_odce8_s4k    * GGML_RESTRICT y, int64_t k);
 
 GGML_API void quantize_row_iq3_xxs_ref(const float * GGML_RESTRICT x, block_iq3_xxs * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_iq4_nl_ref (const float * GGML_RESTRICT x, block_iq4_nl  * GGML_RESTRICT y, int64_t k);
@@ -80,6 +81,7 @@ GGML_API void dequantize_row_odce8_3b_128(const block_odce8_3b_128 * GGML_RESTRI
 GGML_API void dequantize_row_odce8_e8p12(const block_odce8_e8p12 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_odce8_qtip25(const block_odce8_qtip25 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_odce8_qtip30(const block_odce8_qtip30 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_odce8_s4k(const block_odce8_s4k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 
 GGML_API void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_iq2_xs (const block_iq2_xs  * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);

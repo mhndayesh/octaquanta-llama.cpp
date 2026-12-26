@@ -698,6 +698,7 @@ void ggml_compute_forward_add(
         case GGML_TYPE_ODCE8_E8P12:
         case GGML_TYPE_ODCE8_QTIP25:
         case GGML_TYPE_ODCE8_QTIP30:
+        case GGML_TYPE_ODCE8_S4K:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -1163,6 +1164,7 @@ void ggml_compute_forward_add1(
         case GGML_TYPE_ODCE8_E8P12:
         case GGML_TYPE_ODCE8_QTIP25:
         case GGML_TYPE_ODCE8_QTIP30:
+        case GGML_TYPE_ODCE8_S4K:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -1302,6 +1304,7 @@ void ggml_compute_forward_acc(
         case GGML_TYPE_ODCE8_E8P12:
         case GGML_TYPE_ODCE8_QTIP25:
         case GGML_TYPE_ODCE8_QTIP30:
+        case GGML_TYPE_ODCE8_S4K:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5072,6 +5075,7 @@ void ggml_compute_forward_out_prod(
         case GGML_TYPE_ODCE8_E8P12:
         case GGML_TYPE_ODCE8_QTIP25:
         case GGML_TYPE_ODCE8_QTIP30:
+        case GGML_TYPE_ODCE8_S4K:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5410,6 +5414,7 @@ void ggml_compute_forward_set(
         case GGML_TYPE_ODCE8_E8P12:
         case GGML_TYPE_ODCE8_QTIP25:
         case GGML_TYPE_ODCE8_QTIP30:
+        case GGML_TYPE_ODCE8_S4K:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5643,6 +5648,7 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_ODCE8_E8P12:
         case GGML_TYPE_ODCE8_QTIP25:
         case GGML_TYPE_ODCE8_QTIP30:
+        case GGML_TYPE_ODCE8_S4K:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -6386,6 +6392,7 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_ODCE8_E8P12:
         case GGML_TYPE_ODCE8_QTIP25:
         case GGML_TYPE_ODCE8_QTIP30:
+        case GGML_TYPE_ODCE8_S4K:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -12092,6 +12099,9 @@ static void odce8_dequant_row_any_cpu(ggml_type type, const void * row_ptr, floa
             break;
         case GGML_TYPE_ODCE8_QTIP30:
             dequantize_row_odce8_qtip30((const block_odce8_qtip30 *) row_ptr, out, n);
+            break;
+        case GGML_TYPE_ODCE8_S4K:
+            dequantize_row_odce8_s4k((const block_odce8_s4k *) row_ptr, out, n);
             break;
         default:
             GGML_ABORT("unsupported ODCE8 tensor type in CPU MoE");

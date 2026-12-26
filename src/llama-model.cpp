@@ -2744,7 +2744,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 &&
             (t->type == GGML_TYPE_ODCE8_3B || t->type == GGML_TYPE_ODCE8_2B ||
              t->type == GGML_TYPE_ODCE8_E8P12 || t->type == GGML_TYPE_ODCE8_QTIP25 ||
-             t->type == GGML_TYPE_ODCE8_QTIP30) &&
+             t->type == GGML_TYPE_ODCE8_QTIP30 || t->type == GGML_TYPE_ODCE8_S4K) &&
             ne.size() == 2) {
         const LLM_TN_IMPL tn_a(tn.arch, tn.tensor, "odc_a", tn.bid, tn.xid);
         const LLM_TN_IMPL tn_b(tn.arch, tn.tensor, "odc_b", tn.bid, tn.xid);
