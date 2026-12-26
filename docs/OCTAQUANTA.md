@@ -1,5 +1,9 @@
 # OctaQuanta (`ODCE8`) — Developer & User Guide
 
+![Status: Experimental](https://img.shields.io/badge/status-experimental-orange) [![HF GGUF Models](https://img.shields.io/badge/Hugging%20Face-GGUF%20Models-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) [![HF Strata Models](https://img.shields.io/badge/Hugging%20Face-Strata%20Models-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) [![HF Collection](https://img.shields.io/badge/Hugging%20Face-Collection-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/collections/mhndayesh/octaquanta) [![GitHub OctaQuanta](https://img.shields.io/badge/GitHub-OctaQuanta-181717?logo=github)](https://github.com/mhndayesh/OctaQuanta) [![GitHub Strata Fork](https://img.shields.io/badge/GitHub-octaquanta--Strata-181717?logo=github)](https://github.com/mhndayesh/octaquanta-Strata)
+
+![OctaQuanta (ODCE8) Tier 2 v4](assets/octaquanta_v4_hero.png)
+
 **OctaQuanta** is an **architecture-general** `llama.cpp` inference fork implementing **ODCE8** — Tier 1 2-bit (`E8/4E8`) and 3-bit (`E8/8E8`) **E8 Voronoi lattice vector quantization**, plus Tier 2 Gaussian-matched **QuIP# `E8P12`** (`2.0 bpw`) and **QTIP Trellis-Coded Quantization** (`2.5` & `3.0 bpw`), all paired with a matrix-free Kronecker Randomized Hadamard Transform (`RHT`) and optional low-rank FP16 `H-SVD` residuals.
 
 It works generically across **Dense and Mixture-of-Experts (MoE)** LLM architectures supported by `llama.cpp`, enabling large models to fit in significantly less VRAM with high accuracy and native fused GPU/CPU execution.
