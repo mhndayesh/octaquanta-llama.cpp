@@ -526,7 +526,7 @@ if ($resolved.Backend -eq "cpu") {
         $serverArgs.Add("--spec-type"); $serverArgs.Add("draft-mtp")
         $serverArgs.Add("--spec-draft-n-max"); $serverArgs.Add("2")
     }
-    Write-Host "[OctaQuanta] Auto-optimizations: HOT_CACHE=auto, TIERED_HEAD=32768 (S-004), MTP_HEAD_Q4=1 (S-005). Override any with =0. Guide: docs/AGENT_SETUP.md" -ForegroundColor Cyan
+    Write-Host ("[OctaQuanta] Auto-optimizations: HOT_CACHE={0}, TIERED_HEAD={1} (S-004), MTP_HEAD_Q4={2} (S-005). Override any with =0. Guide: docs/AGENT_SETUP.md" -f $envVars["ODCE8_HOT_CACHE_MB"], $envVars["ODCE8_TIERED_HEAD"], $envVars["ODCE8_MTP_HEAD_Q4"]) -ForegroundColor Cyan
 }
 
 Write-Host ""
