@@ -2,7 +2,7 @@
 
 ![Status: Experimental](https://img.shields.io/badge/status-experimental-orange) [![HF GGUF Models](https://img.shields.io/badge/Hugging%20Face-GGUF%20Models-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) [![HF Strata Models](https://img.shields.io/badge/Hugging%20Face-Strata%20Models-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) [![HF Collection](https://img.shields.io/badge/Hugging%20Face-Collection-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/collections/mhndayesh/octaquanta) [![GitHub OctaQuanta](https://img.shields.io/badge/GitHub-OctaQuanta-181717?logo=github)](https://github.com/mhndayesh/OctaQuanta) [![GitHub Strata Fork](https://img.shields.io/badge/GitHub-octaquanta--Strata-181717?logo=github)](https://github.com/mhndayesh/octaquanta-Strata)
 
-![OctaQuanta (ODCE8) Tier 2 v4](assets/octaquanta_v4_hero.png)
+![OctaQuanta (ODCE8) Tier 2 v5](assets/octaquanta_v5_hero.png)
 
 **OctaQuanta** is an **architecture-general** `llama.cpp` inference fork implementing **ODCE8** — Tier 1 2-bit (`E8/4E8`) and 3-bit (`E8/8E8`) **E8 Voronoi lattice vector quantization**, plus Tier 2 Gaussian-matched **QuIP# `E8P12`** (`2.0 bpw`) and **QTIP Trellis-Coded Quantization** (`2.5` & `3.0 bpw`), all paired with a matrix-free Kronecker Randomized Hadamard Transform (`RHT`) and optional low-rank FP16 `H-SVD` residuals.
 
@@ -79,11 +79,11 @@ The published **`Qwen4-35B-A3B`** Tier 2 (`v4`) suite lives at [`mhndayesh/Qwen4
 
 ![octaquanta-llama.cpp Speed Benchmarks](assets/bench_llamacpp_speed.png)
 
-### Quick Variant Picker
-- **`qwen4_v4_e8p12` (`12.49 GB` / `12.21 GB` `_mtp25` s1, 1× 16 GB):** Smallest & fastest plain decode (`100.5–101.0 t/s`, `101.8 t/s` MTP).
-- **`qwen4_v4_mix_e8p12_qtip30` (`14.34 GB` / `14.06 GB` `_mtp25` s1, 1× 16 GB):** Best all-rounder (**`109.3 t/s`** `MTP(2)` `Q5_K`, `72.0%` accept, `7.469` WT2 PPL).
-- **`qwen4_v4_qtip25` (`14.51 GB` / `14.22 GB` `_mtp25` s1, 1× 16 GB):** Best single-GPU perplexity (`7.340` WT2 PPL, `+1.86%` vs FP8).
-- **`qwen4_v4_qtip30` (`16.52 GB` / `16.24 GB` `_mtp25` s1, 2× 16 GB `-sm layer`):** Near-FP8 quality (**`7.232`** WT2 PPL, **`+0.36%`** vs FP8; `75.8 t/s` plain; Windows multi-GPU HIP Graph replay auto-disabled for clean output).
+### Quick Variant Picker (`v5`)
+- **`qwen4_v5_e8p12` (`12.49 GB` / `12.21 GB` `_mtp25` s1, 1× 16 GB):** Smallest & fastest (**`98.4–98.8 t/s`** plain, **`100.2 t/s`** `MTP(2)` `Q5_K`, **`7.489`** WT2 PPL).
+- **`qwen4_v5_mix_e8p12_qtip30` (`14.34 GB` / `14.06 GB` `_mtp25` s1, 1× 16 GB):** Best all-rounder (**`94.9 t/s`** plain / `89.7 t/s` `_mtp25` @ `54.0%` accept, **`7.331`** WT2 PPL).
+- **`qwen4_v5_qtip25` (`14.51 GB` / `14.22 GB` `_mtp25` s1, 1× 16 GB):** Best single-GPU perplexity (**`7.299`** WT2 PPL, `+1.29%` vs FP8) & **`97.6 t/s`** `_mtp25` @ **`67.0%` accept**.
+- **`qwen4_v5_qtip30` (`16.52 GB` / `16.24 GB` `_mtp25` s1, 2× 16 GB `-sm layer`):** Near-FP8 quality (**`7.237`** WT2 PPL, **`+0.43%`** vs FP8; `73.7 t/s` plain / **`61.0 t/s`** `_mtp25` @ `63.5%` accept; Windows multi-GPU HIP Graph replay auto-disabled for clean output).
 
 - **Multi-GPU safety (`T-017` / `T-019`):** `odce8_rht_signs_by_buft` allocates one sign copy per device buffer type, and Windows ROCm multi-GPU HIP Graph replay is auto-disabled (`ODCE8_FORCE_MULTIGPU_GRAPHS=1` to override).
 
@@ -93,7 +93,7 @@ The published **`Qwen4-35B-A3B`** Tier 2 (`v4`) suite lives at [`mhndayesh/Qwen4
 
 ## 1-Click Prebuilt Release & Auto-Detect Launcher
 
-No compiler required on Windows — grab the latest prerelease from **[GitHub Releases (`v0.1.0-experimental`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.1.0-experimental)**:
+No compiler required on Windows — grab the latest release from **[GitHub Releases (`v0.2.0-v5`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.2.0-v5)** *(or `v0.1.0-experimental` prebuilt zip)*:
 
 | Asset | Target Hardware | Contents |
 | --- | --- | --- |
@@ -102,7 +102,7 @@ No compiler required on Windows — grab the latest prerelease from **[GitHub Re
 
 1. Extract the zip anywhere.
 2. Double-click **`Start-OctaQuanta-Chat.bat`**.
-3. The launcher detects your CPU, RAM, and GPU, picks the best backend, lets you choose a local `.gguf` or download any `Qwen4-35B-A3B` Tier 2 (`v4`) variant from Hugging Face (`curl.exe -L -C -` with resume), applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `MTP(2)`, and `-ctk/-ctv q8_0` for `qwen4_v4_qtip30` on `<= 16.5 GiB` GPUs), waits for `/health`, and opens `http://127.0.0.1:8080` in your browser.
+3. The launcher detects your CPU, RAM, and GPU, picks the best backend, lets you choose a local `.gguf` or download any `Qwen4-35B-A3B` Tier 2 (`v5`) variant from Hugging Face (`curl.exe -L -C -` with resume), applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `MTP(2)`, and `-ctk/-ctv q8_0` for `qwen4_v5_qtip30` on `<= 16.5 GiB` GPUs), waits for `/health`, and opens `http://127.0.0.1:8080` in your browser.
 
 For source builds (NVIDIA CUDA, older AMD `gfx*` arches, or Linux/macOS):
 - **Windows:** `scripts\octaquanta\octaquanta-build.ps1` (auto-detects VS2022/2019, CMake, Ninja, `nvcc`, or ROCm SDK)
@@ -196,7 +196,7 @@ Run with `-ngl 0 --no-repack`.
 ```
 
 For models that include native MTP layers (e.g., `Qwen4-35B-A3B`), add `--spec-type draft-mtp --spec-draft-n-max 2`.
-For **`qwen4_v4_qtip30`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0` (or `-sm layer` across 2× 16 GB GPUs).
+For **`qwen4_v5_qtip30`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0` (or `-sm layer` across 2× 16 GB GPUs).
 
 ### `llama-cli` & `llama-bench`
 

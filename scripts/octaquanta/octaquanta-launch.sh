@@ -133,25 +133,25 @@ if [[ -z "$MODEL" ]]; then
   mkdir -p "$MODELS_DIR"
   HF_BASE="https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF/resolve/main"
   echo ""
-  echo "Select Qwen4-35B-A3B OctaQuanta Tier 2 (v4) variant to download (or pass --model /path/to.gguf):"
-  echo "  [1] qwen4_v4_mix_e8p12_qtip30       (25.8 GB total, 14.3 GB s1 - best 1x 16 GB all-rounder, 109.3 t/s MTP)"
-  echo "  [2] qwen4_v4_e8p12                  (24.0 GB total, 12.5 GB s1 - fastest/smallest 1x 16 GB)"
-  echo "  [3] qwen4_v4_qtip25                 (26.0 GB total, 14.5 GB s1 - best 1x 16 GB WT2 PPL 7.340)"
-  echo "  [4] qwen4_v4_qtip30                 (28.0 GB total, 16.5 GB s1 - near-FP8 7.232 PPL, 24 GB+ / 2x 16 GB)"
-  echo "  [5] qwen4_v4_mix_e8p12_qtip30_mtp25 (25.5 GB total, 14.1 GB s1 - Mix compact MTP -283 MB VRAM)"
-  echo "  [6] qwen4_v4_e8p12_mtp25            (23.7 GB total, 12.2 GB s1 - E8P12 compact MTP -283 MB VRAM)"
-  echo "  [7] qwen4_v4_qtip25_mtp25           (25.7 GB total, 14.2 GB s1 - QTIP-2.5 compact MTP -283 MB VRAM)"
-  echo "  [8] qwen4_v4_qtip30_mtp25           (27.7 GB total, 16.2 GB s1 - QTIP-3.0 compact MTP -283 MB VRAM)"
+  echo "Select Qwen4-35B-A3B OctaQuanta Tier 2 (v5) variant to download (or pass --model /path/to.gguf):"
+  echo "  [1] qwen4_v5_mix_e8p12_qtip30       (25.8 GB total, 14.3 GB s1 - best 1x 16 GB all-rounder, 7.331 PPL)"
+  echo "  [2] qwen4_v5_e8p12                  (24.0 GB total, 12.5 GB s1 - fastest/smallest 1x 16 GB, 100.2 t/s MTP)"
+  echo "  [3] qwen4_v5_qtip25                 (26.0 GB total, 14.5 GB s1 - best 1x 16 GB WT2 PPL 7.299)"
+  echo "  [4] qwen4_v5_qtip30                 (28.0 GB total, 16.5 GB s1 - near-FP8 7.237 PPL, 24 GB+ / 2x 16 GB)"
+  echo "  [5] qwen4_v5_mix_e8p12_qtip30_mtp25 (25.5 GB total, 14.1 GB s1 - Mix calibrated MTP -283 MB, 54% accept)"
+  echo "  [6] qwen4_v5_e8p12_mtp25            (23.7 GB total, 12.2 GB s1 - E8P12 calibrated MTP -283 MB VRAM)"
+  echo "  [7] qwen4_v5_qtip25_mtp25           (25.7 GB total, 14.2 GB s1 - QTIP-2.5 calibrated MTP 97.6 t/s, 67% accept)"
+  echo "  [8] qwen4_v5_qtip30_mtp25           (27.7 GB total, 16.2 GB s1 - QTIP-3.0 calibrated MTP 61.0 t/s 2x GPU, 63% accept)"
   read -r -p "Choice [1-8]: " CHOICE
   case "$CHOICE" in
-    1) VAR="qwen4_v4_mix_e8p12_qtip30" ;;
-    2) VAR="qwen4_v4_e8p12" ;;
-    3) VAR="qwen4_v4_qtip25" ;;
-    4) VAR="qwen4_v4_qtip30" ;;
-    5) VAR="qwen4_v4_mix_e8p12_qtip30_mtp25" ;;
-    6) VAR="qwen4_v4_e8p12_mtp25" ;;
-    7) VAR="qwen4_v4_qtip25_mtp25" ;;
-    8) VAR="qwen4_v4_qtip30_mtp25" ;;
+    1) VAR="qwen4_v5_mix_e8p12_qtip30" ;;
+    2) VAR="qwen4_v5_e8p12" ;;
+    3) VAR="qwen4_v5_qtip25" ;;
+    4) VAR="qwen4_v5_qtip30" ;;
+    5) VAR="qwen4_v5_mix_e8p12_qtip30_mtp25" ;;
+    6) VAR="qwen4_v5_e8p12_mtp25" ;;
+    7) VAR="qwen4_v5_qtip25_mtp25" ;;
+    8) VAR="qwen4_v5_qtip30_mtp25" ;;
     *) echo "Invalid choice" >&2; exit 1 ;;
   esac
   DEST="${MODELS_DIR}/${VAR}"

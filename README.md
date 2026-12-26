@@ -2,7 +2,7 @@
 
 ![Status: Experimental](https://img.shields.io/badge/status-experimental-orange) [![HF GGUF Models](https://img.shields.io/badge/Hugging%20Face-GGUF%20Models-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) [![HF Strata Models](https://img.shields.io/badge/Hugging%20Face-Strata%20Models-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) [![HF Collection](https://img.shields.io/badge/Hugging%20Face-Collection-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/collections/mhndayesh/octaquanta) [![GitHub OctaQuanta](https://img.shields.io/badge/GitHub-OctaQuanta-181717?logo=github)](https://github.com/mhndayesh/OctaQuanta) [![GitHub Strata Fork](https://img.shields.io/badge/GitHub-octaquanta--Strata-181717?logo=github)](https://github.com/mhndayesh/octaquanta-Strata)
 
-![OctaQuanta (ODCE8) Tier 2 v4](docs/assets/octaquanta_v4_hero.png)
+![OctaQuanta (ODCE8) Tier 2 v5](docs/assets/octaquanta_v5_hero.png)
 
 > [!WARNING]
 > **Experimental:** OctaQuanta (`ODCE8`) is under active development. GGUF tensor layouts, kernel flags, and benchmarks may evolve.
@@ -15,8 +15,8 @@ All published model repositories live in the **[`mhndayesh/octaquanta`](https://
 
 | Base Model | Type | Format | OctaQuanta Variants | Hugging Face Repo |
 | --- | --- | --- | --- | --- |
-| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | GGUF (`llama.cpp`) | 4 Tier 2 (`v4`) variants × 2 MTP flavors (`Q5_K blk.40` & `_mtp25`) | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) |
-| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | Strata (`.strata v1.1`) | 4 Tier 2 (`v4`) `.strata` variants + shared PLE & MTP *(pairs with [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata))* | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) |
+| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | GGUF (`llama.cpp`) | 4 Tier 2 (`v5`) variants × 2 MTP flavors (`Q5_K blk.40` & calibrated `_mtp25`) | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) |
+| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | Strata (`.strata v1.1`) | 4 Tier 2 (`v5`) `.strata` variants + shared PLE & MTP *(pairs with [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata))* | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) |
 
 ![Qwen4-35B-A3B Quality vs Size](docs/assets/bench_quality_vs_size.png)
 
@@ -43,12 +43,12 @@ Works generically for **any Dense or MoE model** in `llama.cpp`:
 
 ### 1-Click Prebuilt Download (Windows) & Auto-Detect Launcher
 
-No compiler needed on Windows: download a zip from **[GitHub Releases (`v0.1.0-experimental`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.1.0-experimental)**, extract it, and double-click **`Start-OctaQuanta-Chat.bat`**:
+No compiler needed on Windows: download a zip from **[GitHub Releases (`v0.2.0-v5`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.2.0-v5)** *(or `v0.1.0-experimental` prebuilt zip)*, extract it, and double-click **`Start-OctaQuanta-Chat.bat`**:
 
 - **`octaquanta-llama-v0.1.0-win-x64-rocm-gfx1201.zip`** — AMD Radeon RX 9070 / 9070 XT (`gfx1201`) + built-in CPU (AVX2) fallback
 - **`octaquanta-llama-v0.1.0-win-x64-cpu-avx2.zip`** — Universal x86-64 CPU (AVX2)
 
-The launcher automatically detects your CPU, RAM, and GPU, selects the best backend (`rocm` / `cuda` / `cpu`), lets you pick a local `.gguf` or download any `Qwen4-35B-A3B` Tier 2 (`v4`) variant directly from Hugging Face, applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `MTP(2)`, and `-ctk/-ctv q8_0` for `qwen4_v4_qtip30` on 16 GB GPUs), starts `llama-server`, and opens the Web Chat UI in your browser.
+The launcher automatically detects your CPU, RAM, and GPU, selects the best backend (`rocm` / `cuda` / `cpu`), lets you pick a local `.gguf` or download any `Qwen4-35B-A3B` Tier 2 (`v5`) variant directly from Hugging Face, applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `MTP(2)`, and `-ctk/-ctv q8_0` for `qwen4_v5_qtip30` on 16 GB GPUs), starts `llama-server`, and opens the Web Chat UI in your browser.
 
 On Linux/macOS (or to build from source on Windows for NVIDIA CUDA / other AMD GPUs), use the auto-detect scripts in `scripts/octaquanta/`:
 

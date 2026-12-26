@@ -36,67 +36,67 @@ if (-not $ModelsDir) {
 $HF_BASE = "https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF/resolve/main"
 $HF_VARIANTS = @(
     @{
-        Key    = "qwen4_v4_mix_e8p12_qtip30"
-        Label  = "qwen4_v4_mix_e8p12_qtip30       (25.8 GB total, 14.3 GB s1) - Best 1x 16 GB all-rounder (109.3 t/s MTP)"
+        Key    = "qwen4_v5_mix_e8p12_qtip30"
+        Label  = "qwen4_v5_mix_e8p12_qtip30       (25.8 GB total, 14.3 GB s1) - Best 1x 16 GB all-rounder (7.331 PPL)"
         Shards = @(
-            "qwen4_v4_mix_e8p12_qtip30/qwen4_v4_mix_e8p12_qtip30-00001-of-00002.gguf",
-            "qwen4_v4_mix_e8p12_qtip30/qwen4_v4_mix_e8p12_qtip30-00002-of-00002.gguf"
+            "qwen4_v5_mix_e8p12_qtip30/qwen4_v5_mix_e8p12_qtip30-00001-of-00002.gguf",
+            "qwen4_v5_mix_e8p12_qtip30/qwen4_v5_mix_e8p12_qtip30-00002-of-00002.gguf"
         )
     },
     @{
-        Key    = "qwen4_v4_e8p12"
-        Label  = "qwen4_v4_e8p12                  (24.0 GB total, 12.5 GB s1) - Fastest/smallest 1x 16 GB (100.5-101.8 t/s)"
+        Key    = "qwen4_v5_e8p12"
+        Label  = "qwen4_v5_e8p12                  (24.0 GB total, 12.5 GB s1) - Fastest/smallest 1x 16 GB (100.2 t/s MTP)"
         Shards = @(
-            "qwen4_v4_e8p12/qwen4_v4_e8p12-00001-of-00002.gguf",
-            "qwen4_v4_e8p12/qwen4_v4_e8p12-00002-of-00002.gguf"
+            "qwen4_v5_e8p12/qwen4_v5_e8p12-00001-of-00002.gguf",
+            "qwen4_v5_e8p12/qwen4_v5_e8p12-00002-of-00002.gguf"
         )
     },
     @{
-        Key    = "qwen4_v4_qtip25"
-        Label  = "qwen4_v4_qtip25                 (26.0 GB total, 14.5 GB s1) - Best 1x 16 GB WT2 PPL (7.340)"
+        Key    = "qwen4_v5_qtip25"
+        Label  = "qwen4_v5_qtip25                 (26.0 GB total, 14.5 GB s1) - Best 1x 16 GB WT2 PPL (7.299)"
         Shards = @(
-            "qwen4_v4_qtip25/qwen4_v4_qtip25-00001-of-00002.gguf",
-            "qwen4_v4_qtip25/qwen4_v4_qtip25-00002-of-00002.gguf"
+            "qwen4_v5_qtip25/qwen4_v5_qtip25-00001-of-00002.gguf",
+            "qwen4_v5_qtip25/qwen4_v5_qtip25-00002-of-00002.gguf"
         )
     },
     @{
-        Key    = "qwen4_v4_qtip30"
-        Label  = "qwen4_v4_qtip30                 (28.0 GB total, 16.5 GB s1) - Near-FP8 (7.232 PPL, 24 GB+ / 2x 16 GB -sm layer)"
+        Key    = "qwen4_v5_qtip30"
+        Label  = "qwen4_v5_qtip30                 (28.0 GB total, 16.5 GB s1) - Near-FP8 (7.237 PPL, 24 GB+ / 2x 16 GB -sm layer)"
         Shards = @(
-            "qwen4_v4_qtip30/qwen4_v4_qtip30-00001-of-00002.gguf",
-            "qwen4_v4_qtip30/qwen4_v4_qtip30-00002-of-00002.gguf"
+            "qwen4_v5_qtip30/qwen4_v5_qtip30-00001-of-00002.gguf",
+            "qwen4_v5_qtip30/qwen4_v5_qtip30-00002-of-00002.gguf"
         )
     },
     @{
-        Key    = "qwen4_v4_mix_e8p12_qtip30_mtp25"
-        Label  = "qwen4_v4_mix_e8p12_qtip30_mtp25 (25.5 GB total, 14.1 GB s1) - Mix compact MTP (-283 MB VRAM)"
+        Key    = "qwen4_v5_mix_e8p12_qtip30_mtp25"
+        Label  = "qwen4_v5_mix_e8p12_qtip30_mtp25 (25.5 GB total, 14.1 GB s1) - Mix calibrated MTP (-283 MB, 54% accept)"
         Shards = @(
-            "qwen4_v4_mix_e8p12_qtip30_mtp25/qwen4_v4_mix_e8p12_qtip30_mtp25-00001-of-00002.gguf",
-            "qwen4_v4_mix_e8p12_qtip30_mtp25/qwen4_v4_mix_e8p12_qtip30_mtp25-00002-of-00002.gguf"
+            "qwen4_v5_mix_e8p12_qtip30_mtp25/qwen4_v5_mix_e8p12_qtip30_mtp25-00001-of-00002.gguf",
+            "qwen4_v5_mix_e8p12_qtip30_mtp25/qwen4_v5_mix_e8p12_qtip30_mtp25-00002-of-00002.gguf"
         )
     },
     @{
-        Key    = "qwen4_v4_e8p12_mtp25"
-        Label  = "qwen4_v4_e8p12_mtp25            (23.7 GB total, 12.2 GB s1) - E8P12 compact MTP (-283 MB VRAM)"
+        Key    = "qwen4_v5_e8p12_mtp25"
+        Label  = "qwen4_v5_e8p12_mtp25            (23.7 GB total, 12.2 GB s1) - E8P12 calibrated MTP (-283 MB VRAM)"
         Shards = @(
-            "qwen4_v4_e8p12_mtp25/qwen4_v4_e8p12_mtp25-00001-of-00002.gguf",
-            "qwen4_v4_e8p12_mtp25/qwen4_v4_e8p12_mtp25-00002-of-00002.gguf"
+            "qwen4_v5_e8p12_mtp25/qwen4_v5_e8p12_mtp25-00001-of-00002.gguf",
+            "qwen4_v5_e8p12_mtp25/qwen4_v5_e8p12_mtp25-00002-of-00002.gguf"
         )
     },
     @{
-        Key    = "qwen4_v4_qtip25_mtp25"
-        Label  = "qwen4_v4_qtip25_mtp25           (25.7 GB total, 14.2 GB s1) - QTIP-2.5 compact MTP (-283 MB VRAM)"
+        Key    = "qwen4_v5_qtip25_mtp25"
+        Label  = "qwen4_v5_qtip25_mtp25           (25.7 GB total, 14.2 GB s1) - QTIP-2.5 calibrated MTP (97.6 t/s, 67% accept)"
         Shards = @(
-            "qwen4_v4_qtip25_mtp25/qwen4_v4_qtip25_mtp25-00001-of-00002.gguf",
-            "qwen4_v4_qtip25_mtp25/qwen4_v4_qtip25_mtp25-00002-of-00002.gguf"
+            "qwen4_v5_qtip25_mtp25/qwen4_v5_qtip25_mtp25-00001-of-00002.gguf",
+            "qwen4_v5_qtip25_mtp25/qwen4_v5_qtip25_mtp25-00002-of-00002.gguf"
         )
     },
     @{
-        Key    = "qwen4_v4_qtip30_mtp25"
-        Label  = "qwen4_v4_qtip30_mtp25           (27.7 GB total, 16.2 GB s1) - QTIP-3.0 compact MTP (-283 MB VRAM)"
+        Key    = "qwen4_v5_qtip30_mtp25"
+        Label  = "qwen4_v5_qtip30_mtp25           (27.7 GB total, 16.2 GB s1) - QTIP-3.0 calibrated MTP (61.0 t/s 2x GPU, 63% accept)"
         Shards = @(
-            "qwen4_v4_qtip30_mtp25/qwen4_v4_qtip30_mtp25-00001-of-00002.gguf",
-            "qwen4_v4_qtip30_mtp25/qwen4_v4_qtip30_mtp25-00002-of-00002.gguf"
+            "qwen4_v5_qtip30_mtp25/qwen4_v5_qtip30_mtp25-00001-of-00002.gguf",
+            "qwen4_v5_qtip30_mtp25/qwen4_v5_qtip30_mtp25-00002-of-00002.gguf"
         )
     }
 )
