@@ -123,6 +123,7 @@ function Get-AmdGfxArch([string]$GpuName) {
     if ($GpuName -match "6950|6900|6800|W6800") { return "gfx1030" }
     if ($GpuName -match "6750|6700") { return "gfx1031" }
     if ($GpuName -match "6650|6600") { return "gfx1032" }
+    if ($GpuName -match "Radeon Pro 5600M") { return "gfx1011" }
     if ($GpuName -match "5700|5600") { return "gfx1010" }
     if ($GpuName -match "5500") { return "gfx1012" }
     if ($GpuName -match "890M|880M|8060S|8050S") { return "gfx1151" }

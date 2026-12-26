@@ -807,6 +807,11 @@ static bool ggml_backend_zendnn_device_supports_op(ggml_backend_dev_t dev, const
                 return false;
             }
 
+            // ODCE8 types have aborting encoders; let the CPU backend handle them
+            if (weights->type == GGML_TYPE_ODCE8_S4K) {
+                return false;
+            }
+
             if (ggml_zendnn_adaptive_fallback_enabled()) {
                 const int64_t K = inputs->ne[0];
                 const int64_t N = (inputs->ne[1]*inputs->ne[2]*inputs->ne[3]);

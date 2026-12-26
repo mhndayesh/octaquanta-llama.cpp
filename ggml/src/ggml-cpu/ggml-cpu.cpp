@@ -527,6 +527,11 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_SUB:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
+            if (op->op == GGML_OP_ADD && src0->type == GGML_TYPE_ODCE8_S4K &&
+                src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(src0, src1)) {
+                return true;
+            }
             if (src0->type == GGML_TYPE_ODCE8_3B     || src0->type == GGML_TYPE_ODCE8_2B     || src0->type == GGML_TYPE_ODCE8_3B_128 ||
                 src0->type == GGML_TYPE_ODCE8_E8P12  || src0->type == GGML_TYPE_ODCE8_QTIP25 || src0->type == GGML_TYPE_ODCE8_QTIP30 || src0->type == GGML_TYPE_ODCE8_S4K ||
                 op->type   == GGML_TYPE_ODCE8_3B     || op->type   == GGML_TYPE_ODCE8_2B     || op->type   == GGML_TYPE_ODCE8_3B_128 ||
