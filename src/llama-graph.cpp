@@ -1932,7 +1932,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         ggml_tensor * cur_c   = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
         ggml_tensor * cur_rot = ggml_odce8_rht(ctx0, cur_c, s_in, 0);
         ggml_tensor * y_rot   = ggml_mul_mat(ctx0, w, cur_rot);
-        auto it_h = model.odce8_hsvd.find(w);
+        const ggml_tensor * w_base = w->view_src ? w->view_src : w;
+        auto it_h = model.odce8_hsvd.find(w_base);
         if (it_h != model.odce8_hsvd.end() &&
             it_h->second.first->type == GGML_TYPE_F16 &&
             it_h->second.first->ne[0] <= 256) {

@@ -12112,8 +12112,10 @@ void ggml_compute_forward_odce8_moe_gate_up(const ggml_compute_params * params, 
     const int64_t K = packed ? (ids->ne[0] / 2) : ids->ne[0];
     const int64_t T = ids->ne[1];
     const int64_t KT = K * T;
-    const size_t row_bytes_3b = ggml_row_size(g3->type, H);
-    const size_t row_bytes_2b = g2 ? ggml_row_size(g2->type, H) : 0;
+    const size_t g3_row_bytes = ggml_row_size(g3->type, H);
+    const size_t u3_row_bytes = ggml_row_size(u3->type, H);
+    const size_t g2_row_bytes = g2 ? ggml_row_size(g2->type, H) : 0;
+    const size_t u2_row_bytes = u2 ? ggml_row_size(u2->type, H) : 0;
     const uint8_t * g3p = (const uint8_t *) g3->data;
     const uint8_t * u3p = (const uint8_t *) u3->data;
     const uint8_t * g2p = g2 ? (const uint8_t *) g2->data : nullptr;
@@ -12137,18 +12139,18 @@ void ggml_compute_forward_odce8_moe_gate_up(const ggml_compute_params * params, 
         const float * xt = xp + t * H;
         for (int64_t r = 0; r < I; ++r) {
             if (e < n_hot || !g2p) {
-                odce8_dequant_row_any_cpu(g3->type, g3p + ((size_t) e * I + r) * row_bytes_3b, wr.data(), H);
+                odce8_dequant_row_any_cpu(g3->type, g3p + ((size_t) e * I + r) * g3_row_bytes, wr.data(), H);
                 float ag = 0.0f; for (int64_t c = 0; c < H; ++c) ag += wr[c] * xt[c];
                 go[idx * I + r] = ag;
-                odce8_dequant_row_any_cpu(u3->type, u3p + ((size_t) e * I + r) * row_bytes_3b, wr.data(), H);
+                odce8_dequant_row_any_cpu(u3->type, u3p + ((size_t) e * I + r) * u3_row_bytes, wr.data(), H);
                 float au = 0.0f; for (int64_t c = 0; c < H; ++c) au += wr[c] * xt[c];
                 uo[idx * I + r] = au;
             } else {
                 int32_t ec = e - (int32_t) n_hot;
-                odce8_dequant_row_any_cpu(g2->type, g2p + ((size_t) ec * I + r) * row_bytes_2b, wr.data(), H);
+                odce8_dequant_row_any_cpu(g2->type, g2p + ((size_t) ec * I + r) * g2_row_bytes, wr.data(), H);
                 float ag = 0.0f; for (int64_t c = 0; c < H; ++c) ag += wr[c] * xt[c];
                 go[idx * I + r] = ag;
-                odce8_dequant_row_any_cpu(u2->type, u2p + ((size_t) ec * I + r) * row_bytes_2b, wr.data(), H);
+                odce8_dequant_row_any_cpu(u2->type, u2p + ((size_t) ec * I + r) * u2_row_bytes, wr.data(), H);
                 float au = 0.0f; for (int64_t c = 0; c < H; ++c) au += wr[c] * xt[c];
                 uo[idx * I + r] = au;
             }

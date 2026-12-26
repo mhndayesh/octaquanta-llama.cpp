@@ -4140,7 +4140,7 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_moe_gate_up_wmma_i8(
                     const int sl = g * 8 + step * 2 + half_id;
                     if (wt == 47)      odce8_e8p12_decode_lane_i8(blk + 6, sl, s_tab, w0, w1);
                     else if (wt == 48) odce8_qtip_decode_lane_i8<5>(blk + 6, sl, w0, w1);
-                    else               odce8_qtip_decode_lane_i8<6>(blk + 6, sl, w0, w1);
+                    else if (wt == 49) odce8_qtip_decode_lane_i8<6>(blk + 6, sl, w0, w1);
                     const odce8_i32x2_t a_frag = {(int) w0, (int) w1};
                     const int x_off = sb * 256 + g * 64 + step * 16 + half_id * 8;
                     const odce8_i32x2_t b0 = (t0 >= 0) ? *reinterpret_cast<const odce8_i32x2_t *>(x_q + (size_t) t0 * H + x_off) : odce8_zero_i32x2();
@@ -4235,7 +4235,7 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_moe_down_wmma_i8(
                     const int sl = g * 8 + step * 2 + half_id;
                     if (wt == 47)      odce8_e8p12_decode_lane_i8(blk + 6, sl, s_tab, w0, w1);
                     else if (wt == 48) odce8_qtip_decode_lane_i8<5>(blk + 6, sl, w0, w1);
-                    else               odce8_qtip_decode_lane_i8<6>(blk + 6, sl, w0, w1);
+                    else if (wt == 49) odce8_qtip_decode_lane_i8<6>(blk + 6, sl, w0, w1);
                     const odce8_i32x2_t a_frag = {(int) w0, (int) w1};
                     const int x_off = sb * 256 + g * 64 + step * 16 + half_id * 8;
                     const odce8_i32x2_t b0 = (s0 >= 0) ? *reinterpret_cast<const odce8_i32x2_t *>(x_q + (size_t) s0 * I + x_off) : odce8_zero_i32x2();
@@ -4316,7 +4316,7 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_moe_gate_up_grouped(
             uint32_t w0 = 0, w1 = 0;
             if (wt == 47)      odce8_e8p12_decode_lane_i8(blk + 6, lane, s_tab, w0, w1);
             else if (wt == 48) odce8_qtip_decode_lane_i8<5>(blk + 6, lane, w0, w1);
-            else               odce8_qtip_decode_lane_i8<6>(blk + 6, lane, w0, w1);
+            else if (wt == 49) odce8_qtip_decode_lane_i8<6>(blk + 6, lane, w0, w1);
             #pragma unroll
             for (int m = 0; m < 8; ++m) {
                 if (m >= cnt) break;
@@ -4379,7 +4379,7 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_moe_down_grouped(
             uint32_t w0 = 0, w1 = 0;
             if (wt == 47)      odce8_e8p12_decode_lane_i8(blk + 6, lane, s_tab, w0, w1);
             else if (wt == 48) odce8_qtip_decode_lane_i8<5>(blk + 6, lane, w0, w1);
-            else               odce8_qtip_decode_lane_i8<6>(blk + 6, lane, w0, w1);
+            else if (wt == 49) odce8_qtip_decode_lane_i8<6>(blk + 6, lane, w0, w1);
             #pragma unroll
             for (int m = 0; m < 8; ++m) {
                 if (m >= cnt) break;
@@ -4407,8 +4407,14 @@ void ggml_cuda_op_odce8_moe_gate_up(ggml_backend_cuda_context & ctx, ggml_tensor
     const ggml_tensor * g2    = dst->src[4];
     const ggml_tensor * u2    = dst->src[5];
 
-    if (odce8_is_tier2_type(g3->type) || odce8_is_tier2_type(u3->type) ||
-        (g2 && odce8_is_tier2_type(g2->type)) || (u2 && odce8_is_tier2_type(u2->type))) {
+    const bool any_t2 = odce8_is_tier2_type(g3->type) || odce8_is_tier2_type(u3->type) ||
+                        (g2 && odce8_is_tier2_type(g2->type)) || (u2 && odce8_is_tier2_type(u2->type));
+    const bool all_t2 = odce8_is_tier2_type(g3->type) && odce8_is_tier2_type(u3->type) &&
+                        (!g2 || odce8_is_tier2_type(g2->type)) && (!u2 || odce8_is_tier2_type(u2->type));
+    if (any_t2 && !all_t2) {
+        GGML_ABORT("ODCE8 MoE gate_up cannot mix legacy (44/45) and Tier 2 (47/48/49) expert weight types");
+    }
+    if (all_t2) {
         const bool packed = (ids->type == GGML_TYPE_F32);
         const int H = (int) g3->ne[0], I = (int) g3->ne[1], n_hot = (int) g3->ne[2];
         const int n_cold = g2 ? (int) g2->ne[2] : 0;
@@ -4733,7 +4739,12 @@ void ggml_cuda_op_odce8_moe_down_accum(ggml_backend_cuda_context & ctx, ggml_ten
     const ggml_tensor * weights = dst->src[3];
     const ggml_tensor * d2      = dst->src[4];
 
-    if (odce8_is_tier2_type(d3->type) || (d2 && odce8_is_tier2_type(d2->type))) {
+    const bool any_t2 = odce8_is_tier2_type(d3->type) || (d2 && odce8_is_tier2_type(d2->type));
+    const bool all_t2 = odce8_is_tier2_type(d3->type) && (!d2 || odce8_is_tier2_type(d2->type));
+    if (any_t2 && !all_t2) {
+        GGML_ABORT("ODCE8 MoE down_accum cannot mix legacy (44/45) and Tier 2 (47/48/49) expert weight types");
+    }
+    if (all_t2) {
         const bool packed = (ids->type == GGML_TYPE_F32);
         const int I = (int) d3->ne[0], H = (int) d3->ne[1], n_hot = (int) d3->ne[2];
         const int n_cold = d2 ? (int) d2->ne[2] : 0;
@@ -5278,6 +5289,17 @@ static inline bool odce8_mtp_head_q4_enabled() {
     return val;
 }
 
+static __global__ void k_odce8_fill_neg_inf(float * __restrict__ dst, int M, int eff, int T) {
+    const int rem = M - eff;
+    const size_t total = (size_t) T * (size_t) rem;
+    const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        const int t = (int) (idx / (size_t) rem);
+        const int r = eff + (int) (idx % (size_t) rem);
+        dst[(size_t) t * (size_t) M + (size_t) r] = -INFINITY;
+    }
+}
+
 static inline int odce8_mtp_vocab_limit() {
     static const int val = []() {
         const char * e = std::getenv("ODCE8_MTP_VOCAB");
@@ -5445,6 +5467,10 @@ bool ggml_cuda_op_odce8_tiered_lm_head(
     if (entry.hot > 0)  odce8_launch_q4g64_rb4(entry.hot_q4, entry.hot_sc, entry.hot, K, x_q.get(), x_sc.get(), (float *) dst->data, M, 0, T, stream);
     if (entry.cold > 0) odce8_launch_q4g64_rb4(entry.cold_q4, entry.cold_sc, entry.cold, K, x_q.get(), x_sc.get(), (float *) dst->data, M, entry.hot, T, stream);
     if (entry.tail > 0) odce8_launch_q4g64_rb4(entry.tail_q4, entry.tail_sc, entry.tail, K, x_q.get(), x_sc.get(), (float *) dst->data, M, entry.hot + entry.cold, T, stream);
+    if (eff < M) {
+        const size_t fill_n = (size_t) T * (size_t) (M - eff);
+        k_odce8_fill_neg_inf<<<(unsigned) ((fill_n + 255u) / 256u), 256, 0, stream>>>((float *) dst->data, M, eff, T);
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

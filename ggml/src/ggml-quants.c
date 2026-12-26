@@ -13,6 +13,15 @@
 #include <stdlib.h> // for qsort
 #include <stdio.h>  // for GGML_ASSERT
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
 #endif
@@ -2856,8 +2865,7 @@ static int odce8_e12_cmp(const void * a, const void * b) {
     return 0;
 }
 
-static void odce8_e8p12_init(void) {
-    if (g_e8p12_init) return;
+static void odce8_e8p12_init_impl(void) {
     odce8_e12_cand_t cands[1024];
     int cnt = 0;
     const uint8_t vals[4] = {1, 3, 5, 7};
@@ -2883,6 +2891,25 @@ static void odce8_e8p12_init(void) {
     }
     g_e8p12_init = 1;
 }
+
+#ifdef _WIN32
+static INIT_ONCE g_e8p12_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK odce8_e8p12_init_cb(PINIT_ONCE once, PVOID param, PVOID * ctx) {
+    GGML_UNUSED(once);
+    GGML_UNUSED(param);
+    GGML_UNUSED(ctx);
+    odce8_e8p12_init_impl();
+    return TRUE;
+}
+static void odce8_e8p12_init(void) {
+    InitOnceExecuteOnce(&g_e8p12_once, odce8_e8p12_init_cb, NULL, NULL);
+}
+#else
+static pthread_once_t g_e8p12_once = PTHREAD_ONCE_INIT;
+static void odce8_e8p12_init(void) {
+    pthread_once(&g_e8p12_once, odce8_e8p12_init_impl);
+}
+#endif
 
 static inline uint32_t odce8_qtip_hash_cpu(uint32_t u) {
     uint32_t h = u * 0x9E3779B1u;
