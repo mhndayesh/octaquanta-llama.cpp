@@ -44,28 +44,54 @@ fi
 DETECTED_BACKEND="cpu"
 GPU_DESC="None"
 GPU_VRAM_GB=0
+GPU_COUNT=0
 GFX_ARCH=""
+RAM_TOTAL_GB=0
+
+if [[ -r /proc/meminfo ]]; then
+  RAM_KB="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)"
+  if [[ "$RAM_KB" -gt 0 ]]; then
+    RAM_TOTAL_GB="$(( (RAM_KB + 524288) / 1048576 ))"
+  fi
+elif command -v sysctl >/dev/null 2>&1; then
+  RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+  if [[ "$RAM_BYTES" -gt 0 ]]; then
+    RAM_TOTAL_GB="$(( (RAM_BYTES + 536870912) / 1073741824 ))"
+  fi
+fi
 
 if [[ "$OS_NAME" == "Darwin" ]] && [[ "$(uname -m)" == "arm64" ]]; then
   DETECTED_BACKEND="metal"
   GPU_DESC="Apple Silicon Metal"
+  GPU_COUNT=1
 else
   if command -v nvidia-smi >/dev/null 2>&1; then
-    NV_LINE="$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 || true)"
-    if [[ -n "$NV_LINE" ]]; then
+    NV_LINES="$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null || true)"
+    if [[ -n "$NV_LINES" ]]; then
       DETECTED_BACKEND="cuda"
+      GPU_COUNT="$(printf '%s\n' "$NV_LINES" | grep -c . || echo 0)"
+      NV_LINE="$(printf '%s\n' "$NV_LINES" | head -n1)"
       GPU_DESC="$(echo "$NV_LINE" | cut -d',' -f1 | xargs)"
       VRAM_MB="$(echo "$NV_LINE" | cut -d',' -f2 | xargs)"
       GPU_VRAM_GB="$(( (VRAM_MB + 512) / 1024 ))"
     fi
   fi
   if [[ "$DETECTED_BACKEND" != "cuda" ]] && command -v rocminfo >/dev/null 2>&1; then
-    GFX_ARCH="$(rocminfo 2>/dev/null | grep -oE 'gfx[0-9a-z]+' | head -n1 || true)"
-    if [[ -n "$GFX_ARCH" ]]; then
+    ROCM_ARCHES="$(rocminfo 2>/dev/null | awk '
+      /Device Type:/ { in_gpu = ($0 ~ /GPU/) }
+      in_gpu && /Name:[[:space:]]*gfx[0-9a-z]+/ {
+        for (i = 1; i <= NF; i++) if ($i ~ /^gfx[0-9a-z]+$/) { print $i; break }
+        in_gpu = 0
+      }' || true)"
+    if [[ -n "$ROCM_ARCHES" ]]; then
+      # Prefer discrete / non-gfx1036 arches over low-VRAM integrated GPU agents
+      GFX_ARCH="$(printf '%s\n' "$ROCM_ARCHES" | awk '$0 != "gfx1036" { print; found=1; exit } END { if (!found) exit 1 }' || printf '%s\n' "$ROCM_ARCHES" | head -n1)"
+      GPU_COUNT="$(printf '%s\n' "$ROCM_ARCHES" | grep -c -v '^gfx1036$' || true)"
+      if [[ "$GPU_COUNT" -le 0 ]]; then GPU_COUNT="$(printf '%s\n' "$ROCM_ARCHES" | grep -c . || echo 1)"; fi
       DETECTED_BACKEND="rocm"
-      GPU_DESC="AMD ROCm (${GFX_ARCH})"
+      GPU_DESC="AMD ROCm (${GFX_ARCH}, ${GPU_COUNT} GPU)"
       if command -v rocm-smi >/dev/null 2>&1; then
-        VRAM_BYTES="$(rocm-smi --showmeminfo vram 2>/dev/null | grep -i 'Total Memory (B)' | head -n1 | grep -oE '[0-9]+$' || true)"
+        VRAM_BYTES="$(rocm-smi --showmeminfo vram 2>/dev/null | grep -i 'Total Memory (B)' | grep -oE '[0-9]+$' | sort -nr | head -n1 || true)"
         if [[ -n "$VRAM_BYTES" ]]; then
           GPU_VRAM_GB="$(( (VRAM_BYTES + 536870912) / 1073741824 ))"
         fi
@@ -81,9 +107,18 @@ fi
 echo "====================================================="
 echo "  OctaQuanta (ODCE8) - Auto-Detect Chat Launcher"
 echo "====================================================="
-echo "OS      : ${OS_NAME} (${CPU_CORES} threads)"
-echo "GPU     : ${GPU_DESC}"
+echo "OS      : ${OS_NAME} (${CPU_CORES} threads, ${RAM_TOTAL_GB} GB RAM)"
+echo "GPU     : ${GPU_DESC} (${GPU_VRAM_GB} GB VRAM, count=${GPU_COUNT})"
 echo "Backend : ${BACKEND}"
+if [[ "$BACKEND" == "rocm" || "$BACKEND" == "cuda" ]]; then
+  if [[ "$GPU_VRAM_GB" -ge 22 ]] || ( [[ "$GPU_COUNT" -ge 2 ]] && [[ "$GPU_VRAM_GB" -ge 15 ]] ); then
+    echo "Rec     : qwen4_v5_qtip30 / qwen4_v5_qtip30_mtp25 (best quality)"
+  elif [[ "$GPU_VRAM_GB" -ge 15 ]]; then
+    echo "Rec     : qwen4_v5_mix_e8p12_qtip30 or qwen4_v5_qtip25 (fits 1x 16 GB VRAM)"
+  elif [[ "$GPU_VRAM_GB" -gt 0 ]]; then
+    echo "Rec     : qwen4_v5_e8p12_mtp25 (smallest VRAM footprint for <=12 GB cards)"
+  fi
+fi
 
 if [[ "$DETECT_ONLY" -eq 1 ]]; then
   exit 0
@@ -93,9 +128,16 @@ SERVER_BIN=""
 for cand in \
   "${ROOT_DIR}/bin/${BACKEND}/llama-server" \
   "${ROOT_DIR}/build-${BACKEND}/bin/llama-server" \
+  "${ROOT_DIR}"/build-hip-*/bin/llama-server \
   "${ROOT_DIR}/build/bin/llama-server"
 do
   if [[ -x "$cand" ]]; then
+    if [[ "$BACKEND" == "rocm" ]] && [[ -n "$GFX_ARCH" ]]; then
+      TGT_FILE="$(dirname "$cand")/rocm-targets.txt"
+      if [[ -f "$TGT_FILE" ]] && ! grep -q "$GFX_ARCH" "$TGT_FILE"; then
+        continue
+      fi
+    fi
     SERVER_BIN="$cand"
     break
   fi
@@ -126,6 +168,9 @@ if [[ -z "$SERVER_BIN" ]]; then
     cmake "${CMAKE_FLAGS[@]}"
     cmake --build "$BUILD_DIR" --config Release --target llama-server llama-cli llama-bench -j "$CPU_CORES"
     SERVER_BIN="${BUILD_DIR}/bin/llama-server"
+    if [[ "$BACKEND" == "rocm" ]] && [[ -n "$GFX_ARCH" ]] && [[ -d "${BUILD_DIR}/bin" ]]; then
+      printf '%s\n' "$GFX_ARCH" > "${BUILD_DIR}/bin/rocm-targets.txt"
+    fi
   fi
 fi
 
@@ -177,11 +222,24 @@ else
   export ODCE8_HOT_CACHE_MB="${ODCE8_HOT_CACHE_MB:-auto}"
   export ODCE8_TIERED_HEAD="${ODCE8_TIERED_HEAD:-32768}"
   export ODCE8_MTP_HEAD_Q4="${ODCE8_MTP_HEAD_Q4:-1}"
-  if [[ ( "$MODEL" == *"OQ3_HQ"* || "$MODEL" == *"qtip30"* ) ]] && [[ "$GPU_VRAM_GB" -le 16 ]] && [[ "$GPU_VRAM_GB" -gt 0 ]]; then
+  MODEL_LC="$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]')"
+  IS_LARGE=0
+  if [[ "$MODEL_LC" == *"oq3_hq"* ]] || ( [[ "$MODEL_LC" == *"qtip30"* ]] && [[ "$MODEL_LC" != *"mix_e8p12_qtip30"* ]] ); then
+    IS_LARGE=1
+  fi
+  USE_MULTI_LAYER=0
+  if [[ "$IS_LARGE" -eq 1 ]] && [[ "$GPU_COUNT" -ge 2 ]] && [[ "$GPU_VRAM_GB" -le 16 ]] && [[ "$GPU_VRAM_GB" -gt 0 ]]; then
+    ARGS+=(-sm layer)
+    USE_MULTI_LAYER=1
+    echo "[OctaQuanta] Multi-GPU (${GPU_COUNT}x ${GPU_VRAM_GB} GB) detected with large variant: enabling -sm layer."
+  elif [[ "$USE_MULTI_LAYER" -eq 0 ]] && [[ "$GPU_VRAM_GB" -gt 0 ]] && [[ "$GPU_VRAM_GB" -le 13 ]] && [[ "$MODEL_LC" == *"qwen4"* ]]; then
+    ARGS+=(-ctk q8_0 -ctv q8_0)
+    echo "[OctaQuanta Tip] ${GPU_VRAM_GB} GB GPU detected: enabling -ctk/-ctv q8_0 to save VRAM. Recommended variant: e8p12_mtp25."
+  elif [[ "$IS_LARGE" -eq 1 ]] && [[ "$GPU_VRAM_GB" -le 16 ]] && [[ "$GPU_VRAM_GB" -gt 0 ]]; then
     ARGS+=(-ctk q8_0 -ctv q8_0)
     echo "[OctaQuanta Tip] 16 GB GPU with large variant: enabling -ctk/-ctv q8_0. For full speed on qtip30, use 2x GPU (-sm layer) or a Tier 2 13.1-13.5 GiB variant (mix/qtip25/e8p12)."
   fi
-  if [[ "$MODEL" == *"Qwen4"* ]] && [[ "$NO_MTP" -eq 0 ]]; then
+  if [[ "$MODEL_LC" == *"qwen4"* ]] && [[ "$NO_MTP" -eq 0 ]]; then
     ARGS+=(--spec-type draft-mtp --spec-draft-n-max 2)
   fi
   echo "[OctaQuanta] Auto-optimizations: HOT_CACHE=${ODCE8_HOT_CACHE_MB}, TIERED_HEAD=${ODCE8_TIERED_HEAD} (S-004), MTP_HEAD_Q4=${ODCE8_MTP_HEAD_Q4} (S-005). Override any with =0. Guide: docs/AGENT_SETUP.md"

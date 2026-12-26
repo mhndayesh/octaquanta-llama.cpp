@@ -75,17 +75,120 @@ foreach ($candidate in $rocmCandidates) {
 }
 $nvcc = Find-Tool "nvcc.exe" @()
 
-# Detect backend if auto
+function Get-AmdGfxArch([string]$GpuName) {
+    if ($GpuName -match "9070|R9700") { return "gfx1201" }
+    if ($GpuName -match "9060") { return "gfx1200" }
+    if ($GpuName -match "7900|W7900|W7800") { return "gfx1100" }
+    if ($GpuName -match "7800|7700") { return "gfx1101" }
+    if ($GpuName -match "7600") { return "gfx1102" }
+    if ($GpuName -match "6950|6900|6800|W6800") { return "gfx1030" }
+    if ($GpuName -match "6750|6700") { return "gfx1031" }
+    if ($GpuName -match "6650|6600") { return "gfx1032" }
+    if ($GpuName -match "890M|880M|8060S|8050S") { return "gfx1151" }
+    if ($GpuName -match "780M|760M|740M") { return "gfx1103" }
+    return ""
+}
+
+function Get-RegistryVramMap {
+    $map = @{}
+    $classPath = "HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    if (-not (Test-Path $classPath)) { return $map }
+    Get-ChildItem $classPath -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.PSChildName -match "^\d{4}$") {
+            try {
+                $props = Get-ItemProperty $_.PSPath -ErrorAction Stop
+                $desc  = if ($props.PSObject.Properties["DriverDesc"]) { [string]$props.DriverDesc } else { "" }
+                $qw    = if ($props.PSObject.Properties["HardwareInformation.qwMemorySize"]) { $props."HardwareInformation.qwMemorySize" } else { $null }
+                if ($desc -and $null -ne $qw) {
+                    $bytes = 0L
+                    if ($qw -is [byte[]]) {
+                        if ($qw.Length -ge 8) { $bytes = [System.BitConverter]::ToInt64($qw, 0) }
+                        elseif ($qw.Length -ge 4) { $bytes = [System.BitConverter]::ToUInt32($qw, 0) }
+                    } else {
+                        $bytes = [int64]$qw
+                    }
+                    if ($bytes -gt 0) {
+                        $gb = [math]::Round($bytes / 1GB, 2)
+                        if (-not $map.ContainsKey($desc) -or $gb -gt $map[$desc]) {
+                            $map[$desc] = $gb
+                        }
+                    }
+                }
+            } catch { }
+        }
+    }
+    return $map
+}
+
+function Get-RankedBuildGpus {
+    $gpus = New-Object System.Collections.Generic.List[object]
+    $nvSmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if ($nvSmi) {
+        try {
+            $nvOut = & $nvSmi.Source --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null
+            foreach ($line in @($nvOut)) {
+                if ($line -and $line -match "^([^,]+),\s*(\d+)") {
+                    $gpus.Add([PSCustomObject]@{
+                        Vendor  = "NVIDIA"
+                        Name    = $Matches[1].Trim()
+                        VramGb  = [math]::Round([double]$Matches[2] / 1024.0, 2)
+                        GfxArch = ""
+                        IsNamed = $true
+                    })
+                }
+            }
+        } catch { }
+    }
+    $vramMap = Get-RegistryVramMap
+    try {
+        $vcs = @(Get-CimInstance Win32_VideoController -ErrorAction Stop)
+        foreach ($vc in $vcs) {
+            $name = ([string]$vc.Name).Trim()
+            if (-not $name) { continue }
+            if ($name -match "Basic Display|Indirect|Virtual|Parsec|Remote Desktop|Citrix|Meta|Miracast") { continue }
+            $vendor = "Other"
+            if ($name -match "AMD|Radeon") { $vendor = "AMD" }
+            elseif ($name -match "NVIDIA|GeForce|RTX|GTX|Quadro|Tesla") { $vendor = "NVIDIA" }
+            elseif ($name -match "Intel|Arc|Iris|UHD") { $vendor = "Intel" }
+            if ($vendor -eq "NVIDIA" -and @($gpus | Where-Object { $_.Vendor -eq "NVIDIA" }).Count -gt 0) { continue }
+            $vramGb = 0.0
+            if ($vramMap.ContainsKey($name)) {
+                $vramGb = $vramMap[$name]
+            } elseif ($vc.AdapterRAM -and [uint64]$vc.AdapterRAM -gt 0) {
+                $vramGb = [math]::Round([uint64]$vc.AdapterRAM / 1GB, 2)
+            }
+            $gfx = if ($vendor -eq "AMD") { Get-AmdGfxArch $name } else { "" }
+            $isNamed = ($vendor -eq "NVIDIA") -or ($vendor -eq "AMD" -and $gfx -ne "" -and $name -notmatch "^AMD Radeon(\(TM\))? Graphics$")
+            $gpus.Add([PSCustomObject]@{
+                Vendor  = $vendor
+                Name    = $name
+                VramGb  = $vramGb
+                GfxArch = $gfx
+                IsNamed = $isNamed
+            })
+        }
+    } catch { }
+    return @($gpus.ToArray() | Sort-Object -Property @{ Expression = { if ($_.IsNamed) { 1 } else { 0 } }; Descending = $true }, @{ Expression = { $_.VramGb }; Descending = $true })
+}
+
+$rankedGpus = @(Get-RankedBuildGpus)
+
+# Detect backend if auto (rank by highest-VRAM GPU with installed toolchain)
 if ($Backend -eq "auto") {
-    $hasNv = $null -ne (Get-Command nvidia-smi -ErrorAction SilentlyContinue)
-    $vcs   = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
-    $hasAmd = @($vcs | Where-Object { $_.Name -match "AMD|Radeon" }).Count -gt 0
-    if ($hasNv -and $nvcc) {
-        $Backend = "cuda"
-    } elseif ($hasAmd -and $rocmRoot) {
-        $Backend = "rocm"
-    } else {
-        $Backend = "cpu"
+    $Backend = "cpu"
+    foreach ($g in $rankedGpus) {
+        if ($g.Vendor -eq "NVIDIA" -and $nvcc) {
+            $Backend = "cuda"
+            break
+        }
+        if ($g.Vendor -eq "AMD" -and $rocmRoot -and ($g.GfxArch -ne "" -or $FatBuild)) {
+            $Backend = "rocm"
+            break
+        }
+    }
+    if ($Backend -eq "cpu") {
+        if ($nvcc -and @($rankedGpus | Where-Object { $_.Vendor -eq "NVIDIA" }).Count -gt 0) { $Backend = "cuda" }
+        elseif ($rocmRoot -and @($rankedGpus | Where-Object { $_.Vendor -eq "AMD" }).Count -gt 0) { $Backend = "rocm" }
     }
 }
 
@@ -101,19 +204,12 @@ switch ($Backend) {
             if ($FatBuild) {
                 $GfxArch = "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1151;gfx1200;gfx1201"
             } else {
-                $vcs = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "AMD|Radeon" })
-                $gName = if ($vcs.Count -gt 0) { [string]$vcs[0].Name } else { "" }
-                if ($gName -match "9070|R9700") { $GfxArch = "gfx1201" }
-                elseif ($gName -match "9060") { $GfxArch = "gfx1200" }
-                elseif ($gName -match "7900|W7900|W7800") { $GfxArch = "gfx1100" }
-                elseif ($gName -match "7800|7700") { $GfxArch = "gfx1101" }
-                elseif ($gName -match "7600") { $GfxArch = "gfx1102" }
-                elseif ($gName -match "6950|6900|6800|W6800") { $GfxArch = "gfx1030" }
-                elseif ($gName -match "6750|6700") { $GfxArch = "gfx1031" }
-                elseif ($gName -match "6650|6600") { $GfxArch = "gfx1032" }
-                elseif ($gName -match "890M|880M|8060S|8050S") { $GfxArch = "gfx1151" }
-                elseif ($gName -match "780M|760M|740M") { $GfxArch = "gfx1103" }
-                else {
+                $amdRanked = @($rankedGpus | Where-Object { $_.Vendor -eq "AMD" })
+                $primaryAmd = if ($amdRanked.Count -gt 0) { $amdRanked[0] } else { $null }
+                if ($primaryAmd -and $primaryAmd.GfxArch) {
+                    $GfxArch = $primaryAmd.GfxArch
+                } else {
+                    $gName = if ($primaryAmd) { $primaryAmd.Name } else { "" }
                     throw "Could not auto-detect ROCm gfx target for GPU '$gName'. Re-run with -GfxArch <gfxXXXX> or -FatBuild."
                 }
             }
@@ -213,6 +309,12 @@ try {
     & cmd.exe /c "`"$cmdFile`""
     if ($LASTEXITCODE -ne 0) {
         throw "Build failed with exit code $LASTEXITCODE"
+    }
+    if ($Backend -eq "rocm" -and $GfxArch) {
+        $binOut = Join-Path $buildDir "bin"
+        if (Test-Path $binOut) {
+            [System.IO.File]::WriteAllText((Join-Path $binOut "rocm-targets.txt"), $GfxArch, [System.Text.UTF8Encoding]::new($false))
+        }
     }
     Write-Host "[OctaQuanta Build] SUCCESS: $buildDir\bin" -ForegroundColor Green
 } finally {

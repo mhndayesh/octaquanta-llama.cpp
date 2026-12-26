@@ -117,6 +117,55 @@ static inline bool odce8_has_amd_wmma_dev(const ggml_backend_cuda_context & ctx)
     return !odce8_force_dp4a_tiled() && (odce8_is_rdna4_dev(ctx) || odce8_is_rdna3_dev(ctx));
 }
 
+static inline void odce8_log_device_once(const ggml_backend_cuda_context & ctx) {
+    static std::atomic<bool> logged[GGML_CUDA_MAX_DEVICES];
+    const int dev = ctx.device;
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return;
+    if (logged[dev].exchange(true, std::memory_order_relaxed)) return;
+
+    cudaDeviceProp prop{};
+    const int phys = ggml_cuda_info().devices[dev].physical_device;
+    const bool has_prop = (cudaGetDeviceProperties(&prop, phys) == cudaSuccess);
+    size_t free_b = 0, total_b = 0;
+    const bool has_mem = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+
+    const char * path = "CUDA dp4a-tiled";
+#if defined(GGML_USE_HIP)
+    if (odce8_force_dp4a_tiled()) {
+        path = "HIP dp4a-tiled (forced)";
+    } else if (odce8_is_rdna4_dev(ctx)) {
+        path = "RDNA4 WMMA";
+    } else if (odce8_is_rdna3_dev(ctx)) {
+        path = "RDNA3/3.5 WMMA";
+    } else if (odce8_is_rdna2_dev(ctx)) {
+        path = "RDNA2 dp4a-tiled";
+    } else {
+        path = "HIP dp4a-tiled";
+    }
+    const char * arch = has_prop ? prop.gcnArchName : "gfx?";
+#else
+    char arch_buf[32];
+    if (has_prop) {
+        std::snprintf(arch_buf, sizeof(arch_buf), "sm_%d%d", prop.major, prop.minor);
+    } else {
+        std::snprintf(arch_buf, sizeof(arch_buf), "sm_?");
+    }
+    const char * arch = arch_buf;
+#endif
+    const char * hc_env = std::getenv("ODCE8_HOT_CACHE_MB");
+    const char * hc_str = (hc_env && hc_env[0] != '\0') ? hc_env : "auto";
+    const char * th_env = std::getenv("ODCE8_TIERED_HEAD");
+    const char * th_str = (th_env && th_env[0] != '\0') ? th_env : "32768";
+    const char * mtp_env = std::getenv("ODCE8_MTP_HEAD_Q4");
+    const char * mtp_str = (mtp_env && mtp_env[0] != '\0') ? mtp_env : "1";
+
+    GGML_LOG_INFO("[OctaQuanta ODCE8] dev=%d '%s' (%s) | path=%s | VRAM %.2f/%.2f GiB | hot_cache_mb=%s tiered_head=%s mtp_head_q4=%s\n",
+                  dev, has_prop ? prop.name : "unknown", arch, path,
+                  has_mem ? (double) free_b / (1024.0 * 1024.0 * 1024.0) : 0.0,
+                  has_mem ? (double) total_b / (1024.0 * 1024.0 * 1024.0) : 0.0,
+                  hc_str, th_str, mtp_str);
+}
+
 // =========================================================================
 // Iter 8 (Option 5): Bit-Exact Pre-Decoded int8 Hot-Weight VRAM Cache
 // Stores exact int8_t(2 * p[i]) in [-8..+8] + ggml_half block scales (0.5f * d)
@@ -274,10 +323,11 @@ static inline size_t odce8_hot_cache_budget_bytes(int dev) {
     }
     size_t budget = 0;
     if (env == nullptr || std::strcmp(env, "auto") == 0) {
+        const bool is_small_8g  = (total_b > 0 && total_b <= (size_t)  9 * 1024 * 1024 * 1024);
         const bool is_small_12g = (total_b > 0 && total_b <= (size_t) 13 * 1024 * 1024 * 1024);
-        const size_t min_free = is_small_12g ? ((size_t) 1900 * 1024 * 1024) : ((size_t) 2800 * 1024 * 1024);
-        const size_t margin   = is_small_12g ? ((size_t) 1536 * 1024 * 1024) : ((size_t) 2400 * 1024 * 1024);
-        const size_t cap      = is_small_12g ? ((size_t) 1024 * 1024 * 1024) : ((size_t) 2600 * 1024 * 1024);
+        const size_t min_free = is_small_8g ? ((size_t) 1400 * 1024 * 1024) : (is_small_12g ? ((size_t) 1900 * 1024 * 1024) : ((size_t) 2800 * 1024 * 1024));
+        const size_t margin   = is_small_8g ? ((size_t) 1200 * 1024 * 1024) : (is_small_12g ? ((size_t) 1536 * 1024 * 1024) : ((size_t) 2400 * 1024 * 1024));
+        const size_t cap      = is_small_8g ? ((size_t)  512 * 1024 * 1024) : (is_small_12g ? ((size_t) 1024 * 1024 * 1024) : ((size_t) 2600 * 1024 * 1024));
         if (free_b > min_free) {
             budget = std::min(cap, free_b - margin);
         }
@@ -1364,6 +1414,7 @@ void ggml_cuda_op_odce8_mul_mat_vec(
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst) {
+    odce8_log_device_once(ctx);
     const int K = (int) src0->ne[0];
     const int M = (int) src0->ne[1];
     const int T = (int) src1->ne[1];
@@ -3699,6 +3750,7 @@ bool ggml_cuda_op_odce8_mul_mat_wmma(
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst) {
+    odce8_log_device_once(ctx);
     if (odce8_is_tier2_type(src0->type)) {
         const int K = (int) src0->ne[0];
         const int M = (int) src0->ne[1];
@@ -4675,6 +4727,7 @@ static __global__ void __launch_bounds__(256) k_odce8_t2_moe_down_grouped(
 }
 
 void ggml_cuda_op_odce8_moe_gate_up(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    odce8_log_device_once(ctx);
     const ggml_tensor * g3    = dst->src[0];
     const ggml_tensor * u3    = dst->src[1];
     const ggml_tensor * x_rot = dst->src[2];
@@ -5008,6 +5061,7 @@ static __global__ void __launch_bounds__(128) k_odce8_moe_down_accum_decode(
 }
 
 void ggml_cuda_op_odce8_moe_down_accum(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    odce8_log_device_once(ctx);
     const ggml_tensor * d3      = dst->src[0];
     const ggml_tensor * act_rot = dst->src[1];
     const ggml_tensor * ids     = dst->src[2];

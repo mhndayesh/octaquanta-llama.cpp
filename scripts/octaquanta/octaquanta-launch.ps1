@@ -232,7 +232,9 @@ function Get-OctaQuantaHardware {
         }
     } catch { }
 
-    [object[]]$gpuArray = @($gpus.ToArray())
+    [object[]]$gpuArray = @($gpus.ToArray() | Sort-Object -Property `
+        @{ Expression = { if (($_.Vendor -eq "NVIDIA") -or ($_.Vendor -eq "AMD" -and $_.GfxArch -ne "" -and $_.Name -notmatch "^AMD Radeon(\(TM\))? Graphics$")) { 1 } else { 0 } }; Descending = $true }, `
+        @{ Expression = { $_.VramGb }; Descending = $true })
     return [PSCustomObject]@{
         CpuName       = $cpuName
         PhysicalCores = $physCores
@@ -250,6 +252,7 @@ function Find-BackendServer([string]$Name) {
             $candidates = @(
                 (Join-Path $RootDir "bin\rocm\llama-server.exe"),
                 (Join-Path $RootDir "build-hip-win-rel\bin\llama-server.exe"),
+                (Join-Path $RootDir "build-hip-win-rdna234\bin\llama-server.exe"),
                 (Join-Path $RootDir "build-hip-win\bin\llama-server.exe")
             )
         }
@@ -316,34 +319,54 @@ function Resolve-OctaQuantaBinary([object]$Hw, [string]$Requested) {
         }
     }
 
+    $builtTargets = ""
+    $amdMatched = $null
     if ($amdAny.Count -gt 0 -and $rocmExe) {
         $builtTargets = Get-SourceBuildGfxArch $rocmExe
         if ($builtTargets) {
             foreach ($g in $amdAny) {
                 if ($g.GfxArch -and $builtTargets -match [regex]::Escape($g.GfxArch)) {
-                    return [PSCustomObject]@{
-                        Backend = "rocm"
-                        Exe     = $rocmExe
-                        Gpu     = $g
-                        Note    = "Matched AMD $($g.GfxArch) with ROCm binary ($builtTargets)"
-                    }
+                    $amdMatched = $g
+                    break
                 }
             }
         }
-    }
-    if ($amdGfx1201.Count -gt 0 -and $rocmExe) {
-        return [PSCustomObject]@{
-            Backend = "rocm"
-            Exe     = $rocmExe
-            Gpu     = $amdGfx1201[0]
-            Note    = "Matched AMD RDNA4 (gfx1201) with ROCm binary"
+        if (-not $amdMatched -and $amdGfx1201.Count -gt 0 -and -not $builtTargets) {
+            $amdMatched = $amdGfx1201[0]
         }
     }
-    if ($nvAny.Count -gt 0 -and $cudaExe) {
+    $nvMatched = if ($nvAny.Count -gt 0 -and $cudaExe) { $nvAny[0] } else { $null }
+
+    if ($amdMatched -and $nvMatched) {
+        if ($amdMatched.VramGb -ge $nvMatched.VramGb) {
+            return [PSCustomObject]@{
+                Backend = "rocm"
+                Exe     = $rocmExe
+                Gpu     = $amdMatched
+                Note    = "Matched AMD $($amdMatched.GfxArch) ($($amdMatched.VramGb) GB) with ROCm binary ($builtTargets)"
+            }
+        }
         return [PSCustomObject]@{
             Backend = "cuda"
             Exe     = $cudaExe
-            Gpu     = $nvAny[0]
+            Gpu     = $nvMatched
+            Note    = "Matched NVIDIA ($($nvMatched.VramGb) GB) with CUDA binary"
+        }
+    }
+    if ($amdMatched) {
+        $tNote = if ($builtTargets) { " ($builtTargets)" } else { "" }
+        return [PSCustomObject]@{
+            Backend = "rocm"
+            Exe     = $rocmExe
+            Gpu     = $amdMatched
+            Note    = "Matched AMD $($amdMatched.GfxArch) with ROCm binary$tNote"
+        }
+    }
+    if ($nvMatched) {
+        return [PSCustomObject]@{
+            Backend = "cuda"
+            Exe     = $cudaExe
+            Gpu     = $nvMatched
             Note    = "Matched NVIDIA GPU with CUDA binary"
         }
     }
@@ -351,8 +374,9 @@ function Resolve-OctaQuantaBinary([object]$Hw, [string]$Requested) {
     $note = "Using universal CPU (AVX2) backend"
     if ($nvAny.Count -gt 0 -and -not $cudaExe) {
         $note = "NVIDIA GPU detected, but no CUDA binary is bundled in this ZIP; falling back to CPU (run scripts\octaquanta\octaquanta-build.ps1 from source for CUDA)."
-    } elseif ($amdAny.Count -gt 0 -and $amdGfx1201.Count -eq 0) {
-        $note = "AMD GPU ($($amdAny[0].Name)) does not match bundled gfx1201 ROCm build; falling back to CPU (run scripts\octaquanta\octaquanta-build.ps1 from source to target your GPU)."
+    } elseif ($amdAny.Count -gt 0 -and -not $amdMatched) {
+        $tgtLabel = if ($builtTargets) { $builtTargets } else { "none" }
+        $note = "AMD GPU ($($amdAny[0].Name)) does not match ROCm build targets ($tgtLabel); falling back to CPU (run scripts\octaquanta\octaquanta-build.ps1 from source to target your GPU)."
     } elseif (-not $rocmExe -and -not $cudaExe -and -not $cpuExe) {
         return $null
     }
@@ -438,6 +462,18 @@ function Select-ModelPath([string]$ExplicitModel) {
     $local = @(Find-LocalModels)
     Write-Host ""
     Write-Host "=== Select Model ===" -ForegroundColor Cyan
+    if ($resolved -and $resolved.Gpu) {
+        $vGb = [double]$resolved.Gpu.VramGb
+        $dCnt = @($hw.Gpus | Where-Object { $_.Vendor -eq $resolved.Gpu.Vendor -and $_.VramGb -ge 4 }).Count
+        $rec = if ($vGb -ge 22.0 -or ($dCnt -ge 2 -and $vGb -ge 15.0)) {
+            "qwen4_v5_qtip30 / qwen4_v5_qtip30_mtp25 (best quality)"
+        } elseif ($vGb -ge 14.5) {
+            "qwen4_v5_mix_e8p12_qtip30 or qwen4_v5_qtip25 (fits 1x 16 GB VRAM)"
+        } else {
+            "qwen4_v5_e8p12_mtp25 (smallest VRAM footprint for <=12 GB cards)"
+        }
+        Write-Host ("[Recommended for your hardware] {0}" -f $rec) -ForegroundColor DarkCyan
+    }
     $idx = 1
     $choices = @()
     foreach ($m in $local) {
@@ -534,19 +570,34 @@ if ($resolved.Backend -eq "cpu") {
     $envVars["ODCE8_TIERED_HEAD"]  = if ($env:ODCE8_TIERED_HEAD)  { $env:ODCE8_TIERED_HEAD }  else { "32768" }
     $envVars["ODCE8_MTP_HEAD_Q4"]  = if ($env:ODCE8_MTP_HEAD_Q4)  { $env:ODCE8_MTP_HEAD_Q4 }  else { "1" }
 
+    $isLargeModel = ($modelLeaf -match "OQ3_HQ" -or ($modelLeaf -match "qtip30" -and $modelLeaf -notmatch "mix_e8p12_qtip30"))
+    $gpuVramGb = if ($resolved.Gpu) { [double]$resolved.Gpu.VramGb } else { 0.0 }
+    $discreteCount = 0
+    $visEnvName = ""
     if ($resolved.Backend -eq "rocm") {
-        $amdDiscreteCount = @($hw.Gpus | Where-Object { $_.Vendor -eq "AMD" -and $_.VramGb -ge 4 }).Count
-        if ($amdDiscreteCount -gt 1 -and -not $env:HIP_VISIBLE_DEVICES) {
-            $envVars["HIP_VISIBLE_DEVICES"] = "0"
-        }
+        $discreteCount = @($hw.Gpus | Where-Object { $_.Vendor -eq "AMD" -and $_.VramGb -ge 4 }).Count
+        $visEnvName = "HIP_VISIBLE_DEVICES"
     } elseif ($resolved.Backend -eq "cuda") {
-        $nvDiscreteCount = @($hw.Gpus | Where-Object { $_.Vendor -eq "NVIDIA" -and $_.VramGb -ge 4 }).Count
-        if ($nvDiscreteCount -gt 1 -and -not $env:CUDA_VISIBLE_DEVICES) {
-            $envVars["CUDA_VISIBLE_DEVICES"] = "0"
+        $discreteCount = @($hw.Gpus | Where-Object { $_.Vendor -eq "NVIDIA" -and $_.VramGb -ge 4 }).Count
+        $visEnvName = "CUDA_VISIBLE_DEVICES"
+    }
+
+    $useMultiGpuLayer = $false
+    if ($discreteCount -ge 2 -and $visEnvName -and -not [Environment]::GetEnvironmentVariable($visEnvName)) {
+        if ($isLargeModel -and $gpuVramGb -le 16.5) {
+            $useMultiGpuLayer = $true
+            $serverArgs.Add("-sm"); $serverArgs.Add("layer")
+            Write-Host ("[OctaQuanta] Multi-GPU ({0}x {1:N1} GB) detected with {2}: enabling -sm layer across both GPUs." -f $discreteCount, $gpuVramGb, $modelLeaf) -ForegroundColor Cyan
+        } else {
+            $envVars[$visEnvName] = "0"
         }
     }
 
-    if ($modelLeaf -match "OQ3_HQ|qtip30" -and $resolved.Gpu -and $resolved.Gpu.VramGb -le 16.5) {
+    if (-not $useMultiGpuLayer -and $gpuVramGb -gt 0 -and $gpuVramGb -le 13.0 -and $modelLeaf -match "Qwen4") {
+        $serverArgs.Add("-ctk"); $serverArgs.Add("q8_0")
+        $serverArgs.Add("-ctv"); $serverArgs.Add("q8_0")
+        Write-Host ("[OctaQuanta Tip] {0:N1} GB GPU detected: enabling -ctk/-ctv q8_0 to save VRAM. Recommended variant: e8p12_mtp25." -f $gpuVramGb) -ForegroundColor Yellow
+    } elseif (-not $useMultiGpuLayer -and $isLargeModel -and $resolved.Gpu -and $gpuVramGb -le 16.5) {
         $serverArgs.Add("-ctk"); $serverArgs.Add("q8_0")
         $serverArgs.Add("-ctv"); $serverArgs.Add("q8_0")
         Write-Host "[OctaQuanta Tip] 16 GB GPU detected with ${modelLeaf}: enabling -ctk/-ctv q8_0. For full speed on qtip30, use 2x GPU (-sm layer) or a 13.1-13.5 GiB Tier 2 variant (mix/qtip25/e8p12)." -ForegroundColor Yellow
