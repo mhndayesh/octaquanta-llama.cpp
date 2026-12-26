@@ -4,6 +4,9 @@
 
 ![OctaQuanta (ODCE8) Tier 2 v5](assets/octaquanta_v5_hero.png)
 
+> [!NOTE]
+> **AMD RDNA2 & RDNA3/3.5 Support (`T-021`) — No Real Hardware Benchmarks Yet:** Full codepath and 9-arch build support covers RDNA2 (`gfx1030`–`gfx1036`), RDNA3/3.5 (`gfx1100`–`gfx1103`, `gfx1151`), and RDNA4 (`gfx1200`/`gfx1201`) using the exact same `v5` `.gguf` files. **Limitation:** no real RDNA2 or RDNA3 hardware benchmarks have been measured yet — all published live speed and PPL numbers were measured on **RX 9070 XT (`gfx1201`)**.
+
 **OctaQuanta** is an **architecture-general** `llama.cpp` inference fork implementing **ODCE8** — Tier 1 2-bit (`E8/4E8`) and 3-bit (`E8/8E8`) **E8 Voronoi lattice vector quantization**, plus Tier 2 Gaussian-matched **QuIP# `E8P12`** (`2.0 bpw`) and **QTIP Trellis-Coded Quantization** (`2.5` & `3.0 bpw`), all paired with a matrix-free Kronecker Randomized Hadamard Transform (`RHT`) and optional low-rank FP16 `H-SVD` residuals.
 
 It works generically across **Dense and Mixture-of-Experts (MoE)** LLM architectures supported by `llama.cpp`, enabling large models to fit in significantly less VRAM with high accuracy and native fused GPU/CPU execution.
