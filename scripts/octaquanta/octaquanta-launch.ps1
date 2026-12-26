@@ -605,16 +605,16 @@ if ($resolved.Backend -eq "cpu") {
     $discreteCount = @($eligibleGpus).Count
 
     $useMultiGpuLayer = $false
-    if ($discreteCount -ge 2 -and $visEnvName -and -not [Environment]::GetEnvironmentVariable($visEnvName)) {
-        if ($isLargeModel -and $gpuVramGb -le 16.5) {
+    if ($visEnvName -and -not [Environment]::GetEnvironmentVariable($visEnvName)) {
+        if ($discreteCount -ge 2 -and $isLargeModel -and $gpuVramGb -le 16.5) {
             $useMultiGpuLayer = $true
             $serverArgs.Add("-sm"); $serverArgs.Add("layer")
             if ($eligibleGpus.Count -lt $vendorGpus.Count) {
                 $envVars[$visEnvName] = ($eligibleGpus | ForEach-Object { [string]$_.DeviceIndex }) -join ","
             }
             Write-Host ("[OctaQuanta] Multi-GPU ({0}x {1:N1} GB) detected with {2}: enabling -sm layer across compatible GPUs." -f $discreteCount, $gpuVramGb, $modelLeaf) -ForegroundColor Cyan
-        } else {
-            $envVars[$visEnvName] = if ($resolved.Gpu) { [string]$resolved.Gpu.DeviceIndex } else { "0" }
+        } elseif ($discreteCount -ge 1 -and ($eligibleGpus.Count -lt $vendorGpus.Count -or $discreteCount -ge 2)) {
+            $envVars[$visEnvName] = if ($resolved.Gpu) { [string]$resolved.Gpu.DeviceIndex } else { [string]$eligibleGpus[0].DeviceIndex }
         }
     }
 

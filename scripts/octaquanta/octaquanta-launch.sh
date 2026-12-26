@@ -245,7 +245,24 @@ else
     VIS_ENV_VAL="${CUDA_VISIBLE_DEVICES:-}"
   fi
   if [[ -n "$VIS_ENV_VAL" ]]; then
-    VIS_COUNT="$(printf '%s' "$VIS_ENV_VAL" | tr ',' '\n' | grep -c '[^[:space:]]' || true)"
+    # Count valid device entries up to the first negative/invalid index (matching CUDA/HIP semantics), capped at GPU_COUNT
+    VIS_COUNT=0
+    IFS=',' read -r -a _VIS_ARR <<< "$VIS_ENV_VAL"
+    for _vd in "${_VIS_ARR[@]}"; do
+      _vd="${_vd#"${_vd%%[![:space:]]*}"}"
+      _vd="${_vd%"${_vd##*[![:space:]]}"}"
+      [[ -z "$_vd" ]] && break
+      if [[ "$_vd" =~ ^- ]] || [[ "$_vd" == "-1" ]]; then
+        break
+      fi
+      if [[ "$_vd" =~ ^[0-9]+$ ]] && [[ "$GPU_COUNT" -gt 0 ]] && [[ "$_vd" -ge "$GPU_COUNT" ]]; then
+        break
+      fi
+      VIS_COUNT=$((VIS_COUNT + 1))
+    done
+    if [[ "$GPU_COUNT" -gt 0 ]] && [[ "$VIS_COUNT" -gt "$GPU_COUNT" ]]; then
+      VIS_COUNT="$GPU_COUNT"
+    fi
   else
     VIS_COUNT="$GPU_COUNT"
   fi
