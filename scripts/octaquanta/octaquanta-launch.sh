@@ -212,7 +212,7 @@ if [[ -z "$MODEL" ]]; then
   echo "  [6] qwen4_v5_e8p12_mtp25            (23.7 GB total, 12.2 GB s1 - E8P12 calibrated MTP -283 MB VRAM)"
   echo "  [7] qwen4_v5_qtip25_mtp25           (25.7 GB total, 14.2 GB s1 - QTIP-2.5 calibrated MTP 97.6 t/s, 67% accept)"
   echo "  [8] qwen4_v5_qtip30_mtp25           (27.7 GB total, 16.2 GB s1 - QTIP-3.0 calibrated MTP 61.0 t/s 2x GPU, 63% accept)"
-  echo "  [9] qwen4_v5_ultra                  (32.4 GB total, 20.9 GB s1 - 4-bit S4_K near-FP8 quality, 24 GB+ / 2x 16 GB)"
+  echo "  [9] qwen4_v5_ultra                  (31.8 GB total, 20.3 GB s1 - 4-bit S4_K, beats FP8 7.183 PPL, 24 GB+ / 2x 16 GB)"
   read -r -p "Choice [1-9]: " CHOICE
   case "$CHOICE" in
     1) VAR="qwen4_v5_mix_e8p12_qtip30" ;;
@@ -292,7 +292,7 @@ else
     echo "[OctaQuanta Tip] ${GPU_VRAM_GB} GB GPU detected: enabling -ctk/-ctv q8_0 to save VRAM. Recommended variant: e8p12_mtp25."
   elif [[ "$IS_LARGE" -eq 1 ]] && [[ "$GPU_VRAM_GB" -le 16 ]] && [[ "$GPU_VRAM_GB" -gt 0 ]]; then
     ARGS+=(-ctk q8_0 -ctv q8_0)
-    echo "[OctaQuanta Tip] 16 GB GPU with large variant: enabling -ctk/-ctv q8_0. For full speed on qtip30, use 2x GPU (-sm layer) or a Tier 2 13.1-13.5 GiB variant (mix/qtip25/e8p12)."
+    echo "[OctaQuanta Tip] 16 GB GPU with large variant: enabling -ctk/-ctv q8_0. For full speed on qtip30/ultra, use 2x GPU (-sm layer) or a Tier 2 13.1-13.5 GiB variant (mix/qtip25/e8p12)."
   fi
   if [[ "$MODEL_LC" == *"qwen4"* ]] && [[ "$NO_MTP" -eq 0 ]]; then
     ARGS+=(--spec-type draft-mtp --spec-draft-n-max 2)

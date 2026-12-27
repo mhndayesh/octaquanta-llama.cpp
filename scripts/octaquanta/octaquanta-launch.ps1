@@ -93,7 +93,7 @@ $HF_VARIANTS = @(
     },
     @{
         Key    = "qwen4_v5_ultra"
-        Label  = "qwen4_v5_ultra                  (32.4 GB total, 20.9 GB s1) - 4-bit S4_K near-FP8 quality (24 GB+ / 2x 16 GB -sm layer)"
+        Label  = "qwen4_v5_ultra                  (31.8 GB total, 20.3 GB s1) - 4-bit S4_K, beats FP8 (7.183 PPL, 24 GB+ / 2x 16 GB -sm layer)"
         Shards = @(
             "qwen4_v5_ultra/qwen4_v5_ultra-00001-of-00002.gguf",
             "qwen4_v5_ultra/qwen4_v5_ultra-00002-of-00002.gguf"
@@ -641,7 +641,7 @@ if ($resolved.Backend -eq "cpu") {
     } elseif (-not $useMultiGpuLayer -and $isLargeModel -and $resolved.Gpu -and $gpuVramGb -le 16.5) {
         $serverArgs.Add("-ctk"); $serverArgs.Add("q8_0")
         $serverArgs.Add("-ctv"); $serverArgs.Add("q8_0")
-        Write-Host "[OctaQuanta Tip] 16 GB GPU detected with ${modelLeaf}: enabling -ctk/-ctv q8_0. For full speed on qtip30, use 2x GPU (-sm layer) or a 13.1-13.5 GiB Tier 2 variant (mix/qtip25/e8p12)." -ForegroundColor Yellow
+        Write-Host "[OctaQuanta Tip] 16 GB GPU detected with ${modelLeaf}: enabling -ctk/-ctv q8_0. For full speed on qtip30/ultra, use 2x GPU (-sm layer) or a 13.1-13.5 GiB Tier 2 variant (mix/qtip25/e8p12)." -ForegroundColor Yellow
     }
     if ($modelLeaf -match "Qwen4" -and -not $NoMtp) {
         $serverArgs.Add("--spec-type"); $serverArgs.Add("draft-mtp")

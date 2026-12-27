@@ -8,11 +8,11 @@
 > **Experimental:** OctaQuanta (`ODCE8`) is under active development. GGUF tensor layouts, kernel flags, and benchmarks may evolve.
 
 > [!NOTE]
-> **AMD RDNA2 & RDNA3/3.5 Support (`T-021`) — No Real Hardware Benchmarks Yet:**
-> Full build & kernel support is included for **AMD RDNA2** (`gfx1030`–`gfx1036`, RX 6600–6950 XT) and **RDNA3 / RDNA3.5** (`gfx1100`–`gfx1103`, `gfx1151`, RX 7600–7900 XTX, Strix Halo) using the **exact same `v5` `.gguf` model files** (`6.25 KiB` LDS-tiled `dp4a` prefill on RDNA2, dual-arch `WMMA` on RDNA3/3.5, `-FatBuild` 9-arch support).
-> **Limitation:** **No real RDNA2 or RDNA3 hardware benchmarks have been measured yet** — all published live speed and PPL numbers were measured on **AMD RDNA4 (`RX 9070 XT`, `gfx1201`)**. RDNA2/RDNA3 paths were verified via 9-arch fatbin compilation, ISA inspection, and forced-kernel execution on RDNA4. Community RDNA2/RDNA3 benchmark reports are welcome.
+> **AMD CDNA, RDNA1, RDNA2 & RDNA3/3.5 Support (`T-021`/`T-022`) — No Real Non-RDNA4 Benchmarks Yet:**
+> Full build & kernel support covers **AMD CDNA** (`gfx906`, `gfx90a`, `gfx942`), **RDNA1** (`gfx1010`), **RDNA2** (`gfx1030`–`gfx1036`, RX 6600–6950 XT), and **RDNA3 / RDNA3.5** (`gfx1100`–`gfx1103`, `gfx1151`, RX 7600–7900 XTX, Strix Halo) using the **exact same `v5` `.gguf` model files** (`6.25 KiB` LDS-tiled `dp4a` prefill on RDNA2, dual-arch `WMMA` on RDNA3/3.5, `-FatBuild` 9-arch support, Intel Arc SYCL/XPU auto-detect launcher).
+> **Limitation:** **No real RDNA1/2/3 or CDNA hardware benchmarks have been measured yet** — all published live speed and PPL numbers were measured on **AMD RDNA4 (`RX 9070 XT`, `gfx1201`)**. Other arches were verified via cross-compilation, ISA inspection, and forced-kernel execution on RDNA4. Community benchmark reports are welcome.
 
-An **architecture-general** `llama.cpp` inference fork adding native **OctaQuanta (`ODCE8`)** quantization — **Tier 1** 2-bit / 3-bit **E8 Voronoi lattice** (`GGML_TYPE_ODCE8_3B=44`, `2B=45`, `3B_128=46`) and **Tier 2** Gaussian-matched **QuIP# `E8P12`** (`47`) & **QTIP TCQ** (`48/49`, `2.5` & `3.0 bpw`) — for **Dense and Mixture-of-Experts (MoE) LLMs**.
+An **architecture-general** `llama.cpp` inference fork adding native **OctaQuanta (`ODCE8`)** quantization — **Tier 1** 2-bit / 3-bit **E8 Voronoi lattice** (`GGML_TYPE_ODCE8_3B=44`, `2B=45`, `3B_128=46`), **Tier 2** Gaussian-matched **QuIP# `E8P12`** (`47`) & **QTIP TCQ** (`48/49`, `2.5` & `3.0 bpw`), and **4-bit `S4_K` (`GGML_TYPE_ODCE8_S4K=50`, `qwen4_v5_ultra`, beats Official FP8!)** — for **Dense and Mixture-of-Experts (MoE) LLMs**.
 
 ### Available OctaQuanta Models
 
@@ -20,8 +20,8 @@ All published model repositories live in the **[`mhndayesh/octaquanta`](https://
 
 | Base Model | Type | Format | OctaQuanta Variants | Hugging Face Repo |
 | --- | --- | --- | --- | --- |
-| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | GGUF (`llama.cpp`) | 4 Tier 2 (`v5`) variants × 2 MTP flavors (`Q5_K blk.40` & calibrated `_mtp25`) | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) |
-| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | Strata (`.strata v1.1`) | 4 Tier 2 (`v5`) `.strata` variants + shared PLE & MTP *(pairs with [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata))* | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) |
+| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | GGUF (`llama.cpp`) | 5 Tier 2 (`v5`) variants (9 folders: `Q5_K`, `_mtp25`, + `qwen4_v5_ultra`) | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) |
+| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | Strata (`.strata v1.1`) | 5 Tier 2 (`v5`) `.strata` variants (incl. `qwen4_v5_ultra`) + shared PLE & MTP *(pairs with [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata))* | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) |
 
 ![Qwen4-35B-A3B Quality vs Size](docs/assets/bench_quality_vs_size.png)
 
@@ -78,7 +78,7 @@ cmake --build build --config Release --target llama-server llama-cli llama-bench
 ./build/bin/llama-server -m <path/to/model.gguf> -ngl 99 -c 4096 --host 127.0.0.1 --port 8080
 ```
 
-Reference benchmarks (`Qwen4-35B-A3B` Tier 2 `v4` vs. official BF16 & FP8, zero manual `ODCE8_*` env vars; automatic Windows ROCm multi-GPU HIP Graph safety), full build instructions, runtime flags, and the GGML/GGUF developer specification are in **[docs/OCTAQUANTA.md](docs/OCTAQUANTA.md)**. For a copy-paste AI agent setup prompt across AMD, NVIDIA, Intel, Apple Silicon, and CPU, see **[docs/AGENT_SETUP.md](docs/AGENT_SETUP.md)**.
+Reference benchmarks (`Qwen4-35B-A3B` Tier 2 `v5` incl. `qwen4_v5_ultra` beating FP8 vs. official BF16 & FP8, zero manual `ODCE8_*` env vars; automatic Windows ROCm multi-GPU HIP Graph safety), full build instructions, runtime flags, and the GGML/GGUF developer specification are in **[docs/OCTAQUANTA.md](docs/OCTAQUANTA.md)**. For a copy-paste AI agent setup prompt across AMD, NVIDIA, Intel, Apple Silicon, and CPU, see **[docs/AGENT_SETUP.md](docs/AGENT_SETUP.md)**.
 
 ---
 

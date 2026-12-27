@@ -5,7 +5,7 @@
 ![OctaQuanta (ODCE8) Tier 2 v5](assets/octaquanta_v5_hero.png)
 
 > [!NOTE]
-> **AMD RDNA2 & RDNA3/3.5 Support (`T-021`) — No Real Hardware Benchmarks Yet:** Full codepath and 9-arch build support covers RDNA2 (`gfx1030`–`gfx1036`), RDNA3/3.5 (`gfx1100`–`gfx1103`, `gfx1151`), and RDNA4 (`gfx1200`/`gfx1201`) using the exact same `v5` `.gguf` files. **Limitation:** no real RDNA2 or RDNA3 hardware benchmarks have been measured yet — all published live speed and PPL numbers were measured on **RX 9070 XT (`gfx1201`)**.
+> **AMD CDNA, RDNA1, RDNA2 & RDNA3/3.5 Support (`T-021`/`T-022`) — No Real Non-RDNA4 Benchmarks Yet:** Full codepath and multi-arch build support covers CDNA (`gfx906`/`gfx90a`/`gfx942`), RDNA1 (`gfx1010`), RDNA2 (`gfx1030`–`gfx1036`), RDNA3/3.5 (`gfx1100`–`gfx1103`, `gfx1151`), and RDNA4 (`gfx1200`/`gfx1201`) using the exact same `v5` `.gguf` files (plus Intel Arc SYCL/XPU auto-detect launcher). **Limitation:** no real non-RDNA4 hardware benchmarks have been measured yet — all published live speed and PPL numbers were measured on **RX 9070 XT (`gfx1201`)**.
 
 **OctaQuanta** is an **architecture-general** `llama.cpp` inference fork implementing **ODCE8** — Tier 1 2-bit (`E8/4E8`) and 3-bit (`E8/8E8`) **E8 Voronoi lattice vector quantization**, plus Tier 2 Gaussian-matched **QuIP# `E8P12`** (`2.0 bpw`) and **QTIP Trellis-Coded Quantization** (`2.5` & `3.0 bpw`), all paired with a matrix-free Kronecker Randomized Hadamard Transform (`RHT`) and optional low-rank FP16 `H-SVD` residuals.
 
@@ -49,6 +49,7 @@ Standard scalar quantization rounds each weight individually. OctaQuanta jointly
      - **`ODCE8_E8P12` (`47`, `2.0 bpw`, `70 B/256 w`):** Exact QuIP# `E8P12` (`65,536/65,536` unique points, `2 KiB` LDS bit-31 parity LUT).
      - **`ODCE8_QTIP25` (`48`, `2.5 bpw`, `86 B/256 w`):** QTIP TCQ (`K=5`, `S=256` trellis, `256 B` Gaussian `int8` LUT + 4-op ALU hash).
      - **`ODCE8_QTIP30` (`49`, `3.0 bpw`, `102 B/256 w`):** QTIP TCQ (`K=6`, `S=256` trellis, `256 B` Gaussian `int8` LUT + 4-op ALU hash).
+     - **`ODCE8_S4K` (`50`, `4.1875 bpw`, `134 B/256 w`):** 4-bit RHT+GPTQ (`qwen4_v5_ultra`, **beats Official FP8 at `7.183` WT2 PPL**).
 3. **Optional Low-Rank FP16 `H-SVD` Residual**
    - Sensitive dense projections can store compact low-rank factors `A` (`[r, out]`, `F16`) and `B` (`[in, r]`, `F16`).
    - Computed inside a fused epilogue: `y = RHT_inv(W_e8 @ RHT(x)) + A @ (B @ x)`.
@@ -76,7 +77,7 @@ No model-specific edits are required to run a new architecture with OctaQuanta w
 
 ## Reference Model Variants & Verified Benchmarks
 
-The published **`Qwen4-35B-A3B`** Tier 2 (`v4`) suite lives at [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) — 4 variants × 2 `blk.40` MTP flavors (`Q5_K` default for fastest MTP, `_mtp25` for `-283 MB` VRAM).
+The published **`Qwen4-35B-A3B`** Tier 2 (`v5`) suite lives at [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) — 4 `2–3 bit` variants × 2 `blk.40` MTP flavors (`Q5_K` & calibrated `_mtp25`) plus **`qwen4_v5_ultra` (`S4_K`, `GGML_TYPE_ODCE8_S4K=50`)**.
 
 ![Qwen4-35B-A3B Quality vs Size](assets/bench_quality_vs_size.png)
 
@@ -87,6 +88,7 @@ The published **`Qwen4-35B-A3B`** Tier 2 (`v4`) suite lives at [`mhndayesh/Qwen4
 - **`qwen4_v5_mix_e8p12_qtip30` (`14.34 GB` / `14.06 GB` `_mtp25` s1, 1× 16 GB):** Best all-rounder (**`94.9 t/s`** plain / `89.7 t/s` `_mtp25` @ `54.0%` accept, **`7.331`** WT2 PPL).
 - **`qwen4_v5_qtip25` (`14.51 GB` / `14.22 GB` `_mtp25` s1, 1× 16 GB):** Best single-GPU perplexity (**`7.299`** WT2 PPL, `+1.29%` vs FP8) & **`97.6 t/s`** `_mtp25` @ **`67.0%` accept**.
 - **`qwen4_v5_qtip30` (`16.52 GB` / `16.24 GB` `_mtp25` s1, 2× 16 GB `-sm layer`):** Near-FP8 quality (**`7.237`** WT2 PPL, **`+0.43%`** vs FP8; `73.7 t/s` plain / **`61.0 t/s`** `_mtp25` @ `63.5%` accept; Windows multi-GPU HIP Graph replay auto-disabled for clean output).
+- **`qwen4_v5_ultra` (`20.26 GB` s1 + `11.52 GB` s2, `ODCE8_S4K=50`, 2× 16 GB `-sm layer`):** **Beats Official FP8** (**`7.183`** WT2 PPL, **`-0.32%`** vs FP8; `81.7 t/s` `tg128` / `1,782 t/s` `pp512` `llama-bench`).
 
 - **Multi-GPU safety (`T-017` / `T-019`):** `odce8_rht_signs_by_buft` allocates one sign copy per device buffer type, and Windows ROCm multi-GPU HIP Graph replay is auto-disabled (`ODCE8_FORCE_MULTIGPU_GRAPHS=1` to override).
 
