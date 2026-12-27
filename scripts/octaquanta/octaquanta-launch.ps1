@@ -93,10 +93,26 @@ $HF_VARIANTS = @(
     },
     @{
         Key    = "qwen4_v5_ultra"
-        Label  = "qwen4_v5_ultra                  (31.8 GB total, 20.3 GB s1) - 4-bit S4_K, beats FP8 (7.183 PPL, 24 GB+ / 2x 16 GB -sm layer)"
+        Label  = "qwen4_v5_ultra                  (31.8 GB total, 20.3 GB s1) - 4-bit S4_K, beats FP8 (7.166 PPL, 24 GB+ / 2x 16 GB -sm layer)"
         Shards = @(
             "qwen4_v5_ultra/qwen4_v5_ultra-00001-of-00002.gguf",
             "qwen4_v5_ultra/qwen4_v5_ultra-00002-of-00002.gguf"
+        )
+    },
+    @{
+        Key    = "qwen4_v5_fast_mix"
+        Label  = "qwen4_v5_fast_mix               (25.6 GB total, 14.1 GB s1) - E8P12+S4_K, fastest 1x 16 GB MTP (109.9 t/s, 7.374 PPL)"
+        Shards = @(
+            "qwen4_v5_fast_mix/qwen4_v5_fast_mix-00001-of-00002.gguf",
+            "qwen4_v5_fast_mix/qwen4_v5_fast_mix-00002-of-00002.gguf"
+        )
+    },
+    @{
+        Key    = "qwen4_v5_ultra_lite"
+        Label  = "qwen4_v5_ultra_lite             (29.3 GB total, 17.8 GB s1) - QTIP-3.0+S4_K, beats FP8 (7.199 PPL, 87.0 t/s MTP2, 24 GB+ / 2x 16 GB)"
+        Shards = @(
+            "qwen4_v5_ultra_lite/qwen4_v5_ultra_lite-00001-of-00002.gguf",
+            "qwen4_v5_ultra_lite/qwen4_v5_ultra_lite-00002-of-00002.gguf"
         )
     },
     @{

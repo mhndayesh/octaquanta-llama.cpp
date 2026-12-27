@@ -212,8 +212,10 @@ if [[ -z "$MODEL" ]]; then
   echo "  [6] qwen4_v5_e8p12_mtp25            (23.7 GB total, 12.2 GB s1 - E8P12 calibrated MTP -283 MB VRAM)"
   echo "  [7] qwen4_v5_qtip25_mtp25           (25.7 GB total, 14.2 GB s1 - QTIP-2.5 calibrated MTP 97.6 t/s, 67% accept)"
   echo "  [8] qwen4_v5_qtip30_mtp25           (27.7 GB total, 16.2 GB s1 - QTIP-3.0 calibrated MTP 61.0 t/s 2x GPU, 63% accept)"
-  echo "  [9] qwen4_v5_ultra                  (31.8 GB total, 20.3 GB s1 - 4-bit S4_K, beats FP8 7.183 PPL, 24 GB+ / 2x 16 GB)"
-  read -r -p "Choice [1-9]: " CHOICE
+  echo "  [9] qwen4_v5_ultra                  (31.8 GB total, 20.3 GB s1 - 4-bit S4_K, beats FP8 7.166 PPL, 24 GB+ / 2x 16 GB)"
+  echo "  [10] qwen4_v5_fast_mix              (25.6 GB total, 14.1 GB s1 - E8P12+S4_K, fastest 1x 16 GB MTP 109.9 t/s, 7.374 PPL)"
+  echo "  [11] qwen4_v5_ultra_lite            (29.3 GB total, 17.8 GB s1 - QTIP-3.0+S4_K, beats FP8 7.199 PPL, 87.0 t/s MTP2)"
+  read -r -p "Choice [1-11]: " CHOICE
   case "$CHOICE" in
     1) VAR="qwen4_v5_mix_e8p12_qtip30" ;;
     2) VAR="qwen4_v5_e8p12" ;;
@@ -224,6 +226,8 @@ if [[ -z "$MODEL" ]]; then
     7) VAR="qwen4_v5_qtip25_mtp25" ;;
     8) VAR="qwen4_v5_qtip30_mtp25" ;;
     9) VAR="qwen4_v5_ultra" ;;
+    10) VAR="qwen4_v5_fast_mix" ;;
+    11) VAR="qwen4_v5_ultra_lite" ;;
     *) echo "Invalid choice" >&2; exit 1 ;;
   esac
   DEST="${MODELS_DIR}/${VAR}"

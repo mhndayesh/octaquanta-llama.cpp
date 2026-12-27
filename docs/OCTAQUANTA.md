@@ -77,7 +77,7 @@ No model-specific edits are required to run a new architecture with OctaQuanta w
 
 ## Reference Model Variants & Verified Benchmarks
 
-The published **`Qwen4-35B-A3B`** Tier 2 (`v5`) suite lives at [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) — 4 `2–3 bit` variants × 2 `blk.40` MTP flavors (`Q5_K` & calibrated `_mtp25`) plus **`qwen4_v5_ultra` (`S4_K`, `GGML_TYPE_ODCE8_S4K=50`)**.
+The published **`Qwen4-35B-A3B`** Tier 2 (`v5`) suite lives at [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) — **7 verified variants (11 folders)** (`T-025`): 4 `2–3 bit` variants × 2 `blk.40` MTP flavors (`Q5_K` & calibrated `_mtp25`) plus promoted **`qwen4_v5_fast_mix`**, **`qwen4_v5_ultra_lite`**, and **`qwen4_v5_ultra`**.
 
 ![Qwen4-35B-A3B Quality vs Size](assets/bench_quality_vs_size.png)
 
@@ -88,7 +88,9 @@ The published **`Qwen4-35B-A3B`** Tier 2 (`v5`) suite lives at [`mhndayesh/Qwen4
 - **`qwen4_v5_mix_e8p12_qtip30` (`14.34 GB` / `14.06 GB` `_mtp25` s1, 1× 16 GB):** Best all-rounder (**`94.9 t/s`** plain / `89.7 t/s` `_mtp25` @ `54.0%` accept, **`7.331`** WT2 PPL).
 - **`qwen4_v5_qtip25` (`14.51 GB` / `14.22 GB` `_mtp25` s1, 1× 16 GB):** Best single-GPU perplexity (**`7.299`** WT2 PPL, `+1.29%` vs FP8) & **`97.6 t/s`** `_mtp25` @ **`67.0%` accept**.
 - **`qwen4_v5_qtip30` (`16.52 GB` / `16.24 GB` `_mtp25` s1, 2× 16 GB `-sm layer`):** Near-FP8 quality (**`7.237`** WT2 PPL, **`+0.43%`** vs FP8; `73.7 t/s` plain / **`61.0 t/s`** `_mtp25` @ `63.5%` accept; Windows multi-GPU HIP Graph replay auto-disabled for clean output).
-- **`qwen4_v5_ultra` (`20.26 GB` s1 + `11.52 GB` s2, `ODCE8_S4K=50`, 2× 16 GB `-sm layer`):** **Beats Official FP8** (**`7.183`** WT2 PPL, **`-0.32%`** vs FP8; `81.7 t/s` `tg128` / `1,782 t/s` `pp512` `llama-bench`).
+- **`qwen4_v5_ultra` (`20.26 GB` s1 + `11.52 GB` s2, `ODCE8_S4K=50`, 2× 16 GB `-sm layer`):** **Beats Official FP8** (**`7.166`** WT2 PPL, **`-0.56%`** vs FP8; `83.6 t/s` `tg128` / `1,898 t/s` `pp512` / `81.2 t/s` MTP2).
+- **`qwen4_v5_ultra_lite` (`17.83 GB` s1, `QTIP-3.0 + S4_K`, 2× 16 GB `-sm layer`, *promoted*):** **Beats Official FP8** (**`7.199`** WT2 PPL, **`-0.11%`** vs FP8; `83.6 t/s` `tg128` / **`87.0 t/s` MTP2**).
+- **`qwen4_v5_fast_mix` (`14.06 GB` s1, `E8P12 + S4_K`, 1× 16 GB, *promoted*):** **Fastest 1× 16 GB GGUF** (**`109.9 t/s` MTP2** / `100.2 t/s` plain / **`1,982 t/s` `pp512`**, `7.374` PPL).
 
 - **Multi-GPU safety (`T-017` / `T-019`):** `odce8_rht_signs_by_buft` allocates one sign copy per device buffer type, and Windows ROCm multi-GPU HIP Graph replay is auto-disabled (`ODCE8_FORCE_MULTIGPU_GRAPHS=1` to override).
 

@@ -907,6 +907,10 @@ static inline void odce8_ensure_qtip_pair_luts(int dev) {
 #else
     CUDA_CHECK(cudaMemcpyToSymbol(d_odce8_qtip25_pair, h_p25, sizeof(h_p25)));
 #endif
+    if (!odce8_stream_is_capturing(0)) {
+        // Ensure symbol upload completes before non-blocking streams read it
+        CUDA_CHECK(cudaStreamSynchronize(0));
+    }
     if (dev != cur) ggml_cuda_set_device(cur);
     g_odce8_qtip_pair_ready[dev].store(true, std::memory_order_release);
 }
