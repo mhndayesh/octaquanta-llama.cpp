@@ -1011,6 +1011,7 @@ struct llama_model {
     std::unordered_map<std::string, std::vector<std::string>> gguf_kv_arr;
 
     // ODC-E8 metadata tensors
+    int32_t odce8_rht_block_size = 0; // 0 = legacy full-dim RHT (m in {1,3}); 256 = Block-256 Hadamard RHT
     std::unordered_map<int64_t, struct ggml_tensor *> odce8_rht_signs;
     std::map<std::pair<int64_t, ggml_backend_buffer_type_t>, struct ggml_tensor *> odce8_rht_signs_by_buft;
     std::unordered_map<const struct ggml_tensor *, std::pair<struct ggml_tensor *, struct ggml_tensor *>> odce8_hsvd;

@@ -12046,23 +12046,59 @@ static void odce8_rht_row_cpu(const float * src, float * dst, const int8_t * sig
     }
 }
 
+static void odce8_rht_row_b256_cpu(const float * src, float * dst, const int8_t * signs, int dim, int inv) {
+    float buf[256];
+    for (int off = 0; off < dim; off += 256) {
+        const float * sb = src + off;
+        float * db = dst + off;
+        const int8_t * sg = signs + off;
+        if (inv == 0) {
+            for (int i = 0; i < 256; ++i) buf[i] = sb[i] * (float) sg[i];
+        } else {
+            memcpy(buf, sb, 256 * sizeof(float));
+        }
+        for (int step = 1; step < 256; step <<= 1) {
+            for (int j = 0; j < 256; j += step << 1) {
+                for (int k = 0; k < step; ++k) {
+                    float a = buf[j + k];
+                    float c = buf[j + k + step];
+                    buf[j + k] = a + c;
+                    buf[j + k + step] = a - c;
+                }
+            }
+        }
+        if (inv == 0) {
+            for (int i = 0; i < 256; ++i) db[i] = buf[i] * 0.0625f;
+        } else {
+            for (int i = 0; i < 256; ++i) db[i] = buf[i] * 0.0625f * (float) sg[i];
+        }
+    }
+}
+
 void ggml_compute_forward_odce8_rht(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * x = dst->src[0];
     const ggml_tensor * signs_t = dst->src[1];
     const int inv = ggml_get_op_params_i32(dst, 0);
+    const int blk = ggml_get_op_params_i32(dst, 1);
     const int dim = (int) x->ne[0];
     const int64_t nrows = ggml_nelements(x) / dim;
     const float * src = (const float *) x->data;
     float * out = (float *) dst->data;
     const int8_t * signs = (const int8_t *) signs_t->data;
     for (int64_t r = params->ith; r < nrows; r += params->nth) {
-        odce8_rht_row_cpu(src + r * dim, out + r * dim, signs, dim, inv);
+        if (blk == 256) {
+            odce8_rht_row_b256_cpu(src + r * dim, out + r * dim, signs, dim, inv);
+        } else {
+            odce8_rht_row_cpu(src + r * dim, out + r * dim, signs, dim, inv);
+        }
     }
 }
 
 void ggml_compute_forward_odce8_rht_swiglu_rht(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * gu_rot = dst->src[0];
     const ggml_tensor * signs_t = dst->src[1];
+    const int act_type = ggml_get_op_params_i32(dst, 0);
+    const int blk      = ggml_get_op_params_i32(dst, 1);
     const int I = (int) gu_rot->ne[0];
     const int64_t K = gu_rot->ne[1];
     const int64_t T = gu_rot->ne[2];
@@ -12073,13 +12109,26 @@ void ggml_compute_forward_odce8_rht_swiglu_rht(const ggml_compute_params * param
     const int8_t * signs = (const int8_t *) signs_t->data;
     std::vector<float> g(I), u(I), a(I);
     for (int64_t idx = params->ith; idx < KT; idx += params->nth) {
-        odce8_rht_row_cpu(g_base + idx * I, g.data(), signs, I, 1);
-        odce8_rht_row_cpu(u_base + idx * I, u.data(), signs, I, 1);
+        if (blk == 256) {
+            odce8_rht_row_b256_cpu(g_base + idx * I, g.data(), signs, I, 1);
+            odce8_rht_row_b256_cpu(u_base + idx * I, u.data(), signs, I, 1);
+        } else {
+            odce8_rht_row_cpu(g_base + idx * I, g.data(), signs, I, 1);
+            odce8_rht_row_cpu(u_base + idx * I, u.data(), signs, I, 1);
+        }
         for (int i = 0; i < I; ++i) {
             float gi = g[i];
-            a[i] = (gi / (1.0f + expf(-gi))) * u[i];
+            if (act_type == 1) {
+                a[i] = 0.5f * gi * (1.0f + tanhf(0.7978845608028654f * (gi + 0.044715f * gi * gi * gi))) * u[i];
+            } else {
+                a[i] = (gi / (1.0f + expf(-gi))) * u[i];
+            }
         }
-        odce8_rht_row_cpu(a.data(), out + idx * I, signs, I, 0);
+        if (blk == 256) {
+            odce8_rht_row_b256_cpu(a.data(), out + idx * I, signs, I, 0);
+        } else {
+            odce8_rht_row_cpu(a.data(), out + idx * I, signs, I, 0);
+        }
     }
 }
 

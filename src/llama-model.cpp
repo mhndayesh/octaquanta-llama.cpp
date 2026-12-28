@@ -2589,6 +2589,21 @@ void llama_model_base::load_tensors_hadamard() {
             __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
 }
 
+static ggml_backend_buffer_type_t normalize_odce8_buft(ggml_backend_buffer_type_t b) {
+    if (!b) {
+        return nullptr;
+    }
+    if (ggml_backend_buft_is_host(b)) {
+        return ggml_backend_cpu_buffer_type();
+    }
+    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(b)) {
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return ggml_backend_dev_buffer_type(dev);
+        }
+    }
+    return b;
+}
+
 ggml_tensor * llama_model::add_odce8_rht_signs(const std::string & name, const int8_t * sdata, int64_t d) {
     // Allocate one copy per unique device buffer type (matches prism.hadamard.signs) so multi-GPU
     // layer-split (-sm layer) reads local device-resident RHT signs without cross-GPU corruption.
@@ -2600,11 +2615,17 @@ ggml_tensor * llama_model::add_odce8_rht_signs(const std::string & name, const i
         }
         bufts.push_back(b);
     };
-    for (const auto & dl : pimpl->dev_layer) {
-        if (dl.buft_list && !dl.buft_list->empty()) {
-            add_unique(dl.buft_list->front().second);
+    auto add_dev_buft = [&](const auto & dl) {
+        if (dl.dev) {
+            add_unique(normalize_odce8_buft(ggml_backend_dev_buffer_type(dl.dev)));
+        } else if (dl.buft_list && !dl.buft_list->empty()) {
+            add_unique(normalize_odce8_buft(dl.buft_list->front().second));
         }
+    };
+    for (const auto & dl : pimpl->dev_layer) {
+        add_dev_buft(dl);
     }
+    add_dev_buft(pimpl->dev_output);
     add_unique(ggml_backend_cpu_buffer_type());
 
     ggml_tensor * first = nullptr;
@@ -2635,7 +2656,7 @@ ggml_tensor * llama_model::add_odce8_rht_signs(const std::string & name, const i
 
 ggml_tensor * llama_model::get_odce8_rht_signs(int64_t d, const ggml_tensor * ref_w) const {
     if (ref_w && ref_w->buffer) {
-        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(ref_w->buffer);
+        ggml_backend_buffer_type_t buft = normalize_odce8_buft(ggml_backend_buffer_get_type(ref_w->buffer));
         auto it_b = odce8_rht_signs_by_buft.find({d, buft});
         if (it_b != odce8_rht_signs_by_buft.end()) {
             return it_b->second;
@@ -2646,6 +2667,24 @@ ggml_tensor * llama_model::get_odce8_rht_signs(int64_t d, const ggml_tensor * re
 }
 
 void llama_model_base::load_tensors_odce8(llama_model_loader & ml) {
+    // 0. Optional Block-RHT size (0/absent = legacy full-dim RHT; 256 = Block-256 Hadamard RHT)
+    const int64_t kid_bs = gguf_find_key(ml.metadata, "odce8.rht_block_size");
+    if (kid_bs >= 0) {
+        const enum gguf_type kt = gguf_get_kv_type(ml.metadata, kid_bs);
+        int32_t val = -1;
+        if (kt == GGUF_TYPE_UINT32) {
+            val = (int32_t) gguf_get_val_u32(ml.metadata, kid_bs);
+        } else if (kt == GGUF_TYPE_INT32) {
+            val = gguf_get_val_i32(ml.metadata, kid_bs);
+        } else {
+            throw std::runtime_error("odce8.rht_block_size must be uint32 or int32");
+        }
+        if (val != 0 && val != 256) {
+            throw std::runtime_error("unsupported odce8.rht_block_size: expected 0 or 256");
+        }
+        odce8_rht_block_size = val;
+    }
+
     // 1. Dynamically load every odce8.rht_signs.<dim> KV array present in the GGUF (any architecture/dim)
     const int64_t n_kv = gguf_get_n_kv(ml.metadata);
     const std::string prefix = "odce8.rht_signs.";

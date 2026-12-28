@@ -6952,15 +6952,26 @@ static inline bool odce8_rht_dim_valid(int64_t dim) {
     return m == 1 || m == 3;
 }
 
-struct ggml_tensor * ggml_odce8_rht(
+static inline bool odce8_rht_dim_valid_ext(int64_t dim, int32_t block_size) {
+    if (block_size == 0) {
+        return odce8_rht_dim_valid(dim);
+    }
+    if (block_size == 256) {
+        return dim > 0 && (dim % 256) == 0;
+    }
+    return false;
+}
+
+struct ggml_tensor * ggml_odce8_rht_ext(
         struct ggml_context * ctx,
         struct ggml_tensor  * x,
         struct ggml_tensor  * signs_i8,
-        int                   inv) {
+        int                   inv,
+        int                   block_size) {
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(signs_i8->type == GGML_TYPE_I8);
     GGML_ASSERT(signs_i8->ne[0] == x->ne[0]);
-    GGML_ASSERT(odce8_rht_dim_valid(x->ne[0]));
+    GGML_ASSERT(odce8_rht_dim_valid_ext(x->ne[0], block_size));
     GGML_ASSERT(ggml_is_contiguous(x));
     GGML_ASSERT(ggml_is_contiguous(signs_i8));
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
@@ -6968,26 +6979,46 @@ struct ggml_tensor * ggml_odce8_rht(
     result->src[0] = x;
     result->src[1] = signs_i8;
     ggml_set_op_params_i32(result, 0, inv);
+    ggml_set_op_params_i32(result, 1, block_size);
     return result;
 }
 
-// ggml_odce8_rht_swiglu_rht
-struct ggml_tensor * ggml_odce8_rht_swiglu_rht(
+struct ggml_tensor * ggml_odce8_rht(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * signs_i8,
+        int                   inv) {
+    return ggml_odce8_rht_ext(ctx, x, signs_i8, inv, 0);
+}
+
+// ggml_odce8_rht_swiglu_rht / ggml_odce8_rht_act_rht
+struct ggml_tensor * ggml_odce8_rht_act_rht(
         struct ggml_context * ctx,
         struct ggml_tensor  * gu_rot,
-        struct ggml_tensor  * signs_i8) {
+        struct ggml_tensor  * signs_i8,
+        int                   block_size,
+        int                   act_type) {
     GGML_ASSERT(gu_rot->type == GGML_TYPE_F32);
     GGML_ASSERT(gu_rot->ne[3] == 2);
     GGML_ASSERT(signs_i8->type == GGML_TYPE_I8);
     GGML_ASSERT(signs_i8->ne[0] == gu_rot->ne[0]);
-    GGML_ASSERT(odce8_rht_dim_valid(gu_rot->ne[0]));
+    GGML_ASSERT(odce8_rht_dim_valid_ext(gu_rot->ne[0], block_size));
     GGML_ASSERT(ggml_is_contiguous(gu_rot));
     GGML_ASSERT(ggml_is_contiguous(signs_i8));
     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, gu_rot->ne[0], gu_rot->ne[1], gu_rot->ne[2]);
     result->op     = GGML_OP_ODCE8_RHT_SWIGLU_RHT;
     result->src[0] = gu_rot;
     result->src[1] = signs_i8;
+    ggml_set_op_params_i32(result, 0, act_type);
+    ggml_set_op_params_i32(result, 1, block_size);
     return result;
+}
+
+struct ggml_tensor * ggml_odce8_rht_swiglu_rht(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gu_rot,
+        struct ggml_tensor  * signs_i8) {
+    return ggml_odce8_rht_act_rht(ctx, gu_rot, signs_i8, 0, 0);
 }
 
 // ggml_odce8_moe_gate_up

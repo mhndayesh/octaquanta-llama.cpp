@@ -2575,10 +2575,24 @@ extern "C" {
             struct ggml_tensor  * signs_i8,
             int                   inv);
 
+    GGML_API struct ggml_tensor * ggml_odce8_rht_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * signs_i8,
+            int                   inv,
+            int                   block_size);
+
     GGML_API struct ggml_tensor * ggml_odce8_rht_swiglu_rht(
             struct ggml_context * ctx,
             struct ggml_tensor  * gu_rot,
             struct ggml_tensor  * signs_i8);
+
+    GGML_API struct ggml_tensor * ggml_odce8_rht_act_rht(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gu_rot,
+            struct ggml_tensor  * signs_i8,
+            int                   block_size,
+            int                   act_type);
 
     GGML_API struct ggml_tensor * ggml_odce8_moe_gate_up(
             struct ggml_context * ctx,

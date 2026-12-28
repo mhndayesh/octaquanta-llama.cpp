@@ -1930,17 +1930,18 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         ggml_tensor * s_out = model.get_odce8_rht_signs(w->ne[1], w);
         GGML_ASSERT(s_in != nullptr && s_out != nullptr);
         ggml_tensor * cur_c   = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
-        ggml_tensor * cur_rot = ggml_odce8_rht(ctx0, cur_c, s_in, 0);
+        ggml_tensor * cur_rot = ggml_odce8_rht_ext(ctx0, cur_c, s_in, 0, model.odce8_rht_block_size);
         ggml_tensor * y_rot   = ggml_mul_mat(ctx0, w, cur_rot);
         const ggml_tensor * w_base = w->view_src ? w->view_src : w;
         auto it_h = model.odce8_hsvd.find(w_base);
-        if (it_h != model.odce8_hsvd.end() &&
+        if (model.odce8_rht_block_size == 0 &&
+            it_h != model.odce8_hsvd.end() &&
             it_h->second.first->type == GGML_TYPE_F16 &&
             it_h->second.first->ne[0] <= 256) {
             ggml_tensor * hb = ggml_mul_mat(ctx0, it_h->second.second, cur_c);
             res = ggml_odce8_rht_inv_add_hsvd(ctx0, y_rot, s_out, it_h->second.first, hb);
         } else {
-            res = ggml_odce8_rht(ctx0, y_rot, s_out, 1);
+            res = ggml_odce8_rht_ext(ctx0, y_rot, s_out, 1, model.odce8_rht_block_size);
             if (it_h != model.odce8_hsvd.end()) {
                 ggml_tensor * hb = ggml_mul_mat(ctx0, it_h->second.second, cur_c);
                 ggml_tensor * ha = ggml_mul_mat(ctx0, it_h->second.first, hb);
@@ -2495,14 +2496,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
 
+    auto has_lora_w = [&](ggml_tensor * w) -> bool {
+        if (!w || !loras) return false;
+        for (const auto & lora : *loras) {
+            if (lora.first->get_weight(w) != nullptr) return true;
+        }
+        return false;
+    };
     const bool odce8_moe_eligible =
         gate_exps && up_exps && down_exps &&
         is_odce8_weight_type(gate_exps->type) &&
         is_odce8_weight_type(up_exps->type) &&
         is_odce8_weight_type(down_exps->type) &&
-        type_op == LLM_FFN_SILU &&
+        (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU) &&
         !weight_before_ffn && !gate_exps_b && !up_exps_b && !down_exps_b && !post_exp_norm &&
+        !has_lora_w(gate_exps) && !has_lora_w(up_exps) && !has_lora_w(down_exps) &&
         (il < 0 || hparams.swiglu_clamp_exp[il] <= 1e-6f);
+    const int odce8_act_type = (type_op == LLM_FFN_GELU) ? 1 : 0;
 
     if (odce8_moe_eligible &&
             gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX && norm_w &&
@@ -2520,13 +2530,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * logits_c = ggml_is_contiguous(logits_f) ? logits_f : ggml_cont(ctx0, logits_f);
             ggml_tensor * rw       = ggml_odce8_moe_router(ctx0, logits_c, (int32_t) n_expert_used);
             ggml_tensor * cur_c    = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
-            ggml_tensor * cur_rot  = odce8_cur_rot_in ? odce8_cur_rot_in : ggml_odce8_rht(ctx0, cur_c, s_h, 0);
+            ggml_tensor * cur_rot  = (odce8_cur_rot_in && model.odce8_rht_block_size == 0) ? odce8_cur_rot_in : ggml_odce8_rht_ext(ctx0, cur_c, s_h, 0, model.odce8_rht_block_size);
             ggml_tensor * gu_rot   = ggml_odce8_moe_gate_up(ctx0,
                     gate_exps, up_exps, cur_rot, rw, find_2b(gate_exps), find_2b(up_exps));
-            ggml_tensor * act_rot  = ggml_odce8_rht_swiglu_rht(ctx0, gu_rot, s_i);
+            ggml_tensor * act_rot  = ggml_odce8_rht_act_rht(ctx0, gu_rot, s_i, model.odce8_rht_block_size, odce8_act_type);
             ggml_tensor * dn_rot   = ggml_odce8_moe_down_accum(ctx0,
                     down_exps, act_rot, rw, rw, find_2b(down_exps));
-            return ggml_odce8_rht(ctx0, dn_rot, s_h, 1);
+            return ggml_odce8_rht_ext(ctx0, dn_rot, s_h, 1, model.odce8_rht_block_size);
         }
     }
 
@@ -2699,13 +2709,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * ids_c    = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
             ggml_tensor * wts_2d   = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
             ggml_tensor * wts_c    = ggml_is_contiguous(wts_2d) ? wts_2d : ggml_cont(ctx0, wts_2d);
-            ggml_tensor * cur_rot  = odce8_cur_rot_in ? odce8_cur_rot_in : ggml_odce8_rht(ctx0, cur_c, s_h, 0);
+            ggml_tensor * cur_rot  = (odce8_cur_rot_in && model.odce8_rht_block_size == 0) ? odce8_cur_rot_in : ggml_odce8_rht_ext(ctx0, cur_c, s_h, 0, model.odce8_rht_block_size);
             ggml_tensor * gu_rot   = ggml_odce8_moe_gate_up(ctx0,
                     gate_exps, up_exps, cur_rot, ids_c, find_2b(gate_exps), find_2b(up_exps));
-            ggml_tensor * act_rot  = ggml_odce8_rht_swiglu_rht(ctx0, gu_rot, s_i);
+            ggml_tensor * act_rot  = ggml_odce8_rht_act_rht(ctx0, gu_rot, s_i, model.odce8_rht_block_size, odce8_act_type);
             ggml_tensor * dn_rot   = ggml_odce8_moe_down_accum(ctx0,
                     down_exps, act_rot, ids_c, wts_c, find_2b(down_exps));
-            return ggml_odce8_rht(ctx0, dn_rot, s_h, 1);
+            return ggml_odce8_rht_ext(ctx0, dn_rot, s_h, 1, model.odce8_rht_block_size);
         }
     }
 
