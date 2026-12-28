@@ -12,16 +12,16 @@
 > Full build & kernel support covers **AMD CDNA** (`gfx906`, `gfx90a`, `gfx942`), **RDNA1** (`gfx1010`), **RDNA2** (`gfx1030`–`gfx1036`, RX 6600–6950 XT), and **RDNA3 / RDNA3.5** (`gfx1100`–`gfx1103`, `gfx1151`, RX 7600–7900 XTX, Strix Halo) using the **exact same `v5` `.gguf` model files** (`6.25 KiB` LDS-tiled `dp4a` prefill on RDNA2, dual-arch `WMMA` on RDNA3/3.5, `-FatBuild` 9-arch support, Intel Arc SYCL/XPU auto-detect launcher).
 > **Limitation:** **No real RDNA1/2/3 or CDNA hardware benchmarks have been measured yet** — all published live speed and PPL numbers were measured on **AMD RDNA4 (`RX 9070 XT`, `gfx1201`)**. Other arches were verified via cross-compilation, ISA inspection, and forced-kernel execution on RDNA4. Community benchmark reports are welcome.
 
-An **architecture-general** `llama.cpp` inference fork adding native **OctaQuanta (`ODCE8`)** quantization — **Tier 1** 2-bit / 3-bit **E8 Voronoi lattice** (`GGML_TYPE_ODCE8_3B=44`, `2B=45`, `3B_128=46`), **Tier 2** Gaussian-matched **QuIP# `E8P12`** (`47`) & **QTIP TCQ** (`48/49`, `2.5` & `3.0 bpw`), and **4-bit `S4_K` (`GGML_TYPE_ODCE8_S4K=50`, `qwen4_v5_ultra`, beats Official FP8!)** — for **Dense and Mixture-of-Experts (MoE) LLMs**.
+An **architecture-general** `llama.cpp` inference fork adding native **OctaQuanta (`ODCE8`)** quantization — **Tier 1** 2-bit / 3-bit **E8 Voronoi lattice** (`GGML_TYPE_ODCE8_3B=44`, `2B=45`, `3B_128=46`), **Tier 2** Gaussian-matched **QuIP# `E8P12`** (`47`) & **QTIP TCQ** (`48/49`, `2.5` & `3.0 bpw`), and **4-bit `S4_K` (`GGML_TYPE_ODCE8_S4K=50`)** — with **Block-256 RHT** & **GeGLU** for **Dense, MoE, and DeepSeek MLA LLMs**.
 
-### Available OctaQuanta Models
+### Published Flagship Models (Hugging Face)
 
-All published model repositories live in the **[`mhndayesh/octaquanta`](https://huggingface.co/collections/mhndayesh/octaquanta)** Hugging Face collection *(one repo per base model containing all its OctaQuanta variants)*:
+All published model repositories live in the **[`mhndayesh/octaquanta`](https://huggingface.co/collections/mhndayesh/octaquanta)** Hugging Face collection *(one repo per base model containing all its OctaQuanta variants)*. Any other supported Dense, MoE, or MLA model can be quantized locally via `octaquanta-quantize` in [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta):
 
 | Base Model | Type | Format | OctaQuanta Variants | Hugging Face Repo |
 | --- | --- | --- | --- | --- |
 | **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | GGUF (`llama.cpp`) | 7 Tier 2 (`v5`) variants (11 folders: 4×2 + `fast_mix`, `ultra_lite`, `ultra`) | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) |
-| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | Strata (`.strata v1.1`) | 7 Tier 2 (`v5`) `.strata` variants (incl. `fast_mix`, `ultra_lite`, `ultra`) + shared PLE & MTP *(pairs with [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata))* | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) |
+| **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | Strata (`.strata v1.1` & `v2`) | 7 Tier 2 (`v5`) `.strata` variants (incl. `fast_mix`, `ultra_lite`, `ultra`) + shared PLE & MTP *(pairs with [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata))* | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) |
 
 ![Qwen4-35B-A3B Quality vs Size](docs/assets/bench_quality_vs_size.png)
 
@@ -33,20 +33,21 @@ All published model repositories live in the **[`mhndayesh/octaquanta`](https://
 
 ### What It Does & How It Works
 Instead of rounding each weight independently like standard scalar quantization, OctaQuanta quantizes weights in **8-dimensional lattice groups**:
-1. **Kronecker Randomized Hadamard Transform (`RHT`)** — a fast, matrix-free `O(d log d)` orthogonal rotation spreads outlier weights evenly across coordinates (supports any `m × 2^k` dim with `m ∈ {1, 3}`).
+1. **Block-256 & Kronecker Randomized Hadamard Transform (`RHT`)** — a fast, matrix-free `O(d log d)` orthogonal rotation spreads outlier weights evenly across coordinates. **Block-256 RHT** (`odce8.rht_block_size = 256`) supports *any* dim divisible by 256 (with legacy full-dim `m × 2^k`, `m ∈ {1, 3}` retained for backward compatibility).
 2. **8D E8 Voronoi Lattice Packing (`ODCE8_3B` / `ODCE8_2B`)** — packs 8 rotated weights jointly onto nested `E8/8E8` (**3.03125 bpw**) or `E8/4E8` (**2.03125 bpw**) Voronoi lattice points with GPTQ error feedback.
 3. **Optional Low-Rank FP16 `H-SVD` Residual** — adds back the top singular directions (`y = RHT_inv(W_e8 @ RHT(x)) + A @ B @ x`) in a fused epilogue for sensitive dense projections.
 4. **Native Fused Execution (No Full-Weight Materialization)** — decodes directly in registers/WMMA with AMD ROCm/HIP (`gfx1030..gfx1201` fat build, `T-023` `QTIP-2.5` 16 KiB pair-LUT + 256 B LDS `QTIP` prefill/decode, `T-024` SWAR `S4_K` + templated WMMA prefill giving up to **`2,388 t/s` `pp512` / `103.3 t/s` `tg128`** on `E8P12`, **`2,291 t/s` `pp512`** on `QTIP-2.5`, and **`2,184 t/s` `pp512` / `85.1 t/s` plain / `79.9 t/s` MTP2** on `Ultra` PPL `7.178`, `gfx1201` INT8 WMMA + 1× GPU HIP Graphs, `S-004` tiered `lm_head`, `S-005` `Q4_G64` MTP draft head, async D2D `h_nextn` persistence, and per-`buft` multi-GPU `-sm layer` RHT signs; multi-GPU Windows ROCm graphs intentionally off per `T-019`), NVIDIA CUDA (portable `width=32` warp kernels), optional bit-exact `int8` hot-weight VRAM cache, and universal CPU fallback (`-ngl 0 --no-repack`).
 
-### General Architecture Support
-Works generically for **any Dense or MoE model** in `llama.cpp`:
-- Automatically loads any `odce8.rht_signs.<dim>` metadata key and refcounted `odce8.engram_rht_signs`
+### General Architecture Support (`T-028`)
+Works generically for **Dense (`llama`, `mistral`, `qwen2`, `smollm3`, `qwen3`, `gemma2`, `gemma3`), MoE (`qwen3_moe`, `mixtral`, `qwen4exp`), and DeepSeek MLA (`deepseek_v2`, `deepseek_v3`)** models — quantize any supported HF checkpoint with `octaquanta-quantize` in [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta):
+- Supports both **Block-256 RHT** (`odce8.rht_block_size = 256`, any dim divisible by 256) and legacy full-dim `m ∈ {1, 3} × 2^k` RHT, plus **GeGLU (`LLM_FFN_GELU`)** alongside SwiGLU in CPU/CUDA/HIP kernels
+- Automatically loads any `odce8.rht_signs.<dim>` metadata key (per unique device `buft` + CPU) and refcounted `odce8.engram_rht_signs`
 - Automatically attaches `.odc_a` / `.odc_b` H-SVD residuals to any `ODCE8_3B` / `ODCE8_2B` projection
-- Automatically loads mixed hot-3-bit / cold-2-bit MoE experts (`.weight_2b`) and dispatches fused `ODCE8` MoE kernels in the shared `build_moe_ffn()` path (with full LoRA adapter compatibility)
+- Automatically loads mixed hot-3-bit / cold-2-bit MoE experts (`.weight_2b`) and dispatches fused `ODCE8` MoE kernels in the shared `build_moe_ffn()` path (with full LoRA adapter and `cur_rot` guards)
 
 ### Companion Repositories
 - **Pre-Quantized Models (Hugging Face Collection):** [`mhndayesh/octaquanta`](https://huggingface.co/collections/mhndayesh/octaquanta) *(one repository per base model containing all OctaQuanta variants)*
-- **Strata Inference Fork (`.strata v1.1`, CUDA/ROCm/SYCL/Metal/CPU):** [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata) (`odce8-q4lite` branch)
+- **Strata Inference Fork (`.strata v1.1` & `v2`, CUDA/ROCm/SYCL/Metal/CPU):** [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata) (`odce8-q4lite` branch)
 - **Quantization, GGUF Export & Tooling:** [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta) *(keeps this C/C++/HIP/CUDA fork lean and easy to rebase onto upstream `ggml-org/llama.cpp`)*
 - **Underlying Research & ODC Architecture Paper:** [`mhndayesh/AtomODM-on-demand-construct`](https://github.com/mhndayesh/AtomODM-on-demand-construct)
 

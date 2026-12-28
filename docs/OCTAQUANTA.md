@@ -13,7 +13,7 @@ It works generically across **Dense and Mixture-of-Experts (MoE)** LLM architect
 
 ### Ecosystem Links
 - **Inference Runtime (this repo):** [`mhndayesh/octaquanta-llama.cpp`](https://github.com/mhndayesh/octaquanta-llama.cpp)
-- **Strata Inference Fork (`.strata v1.1`, CUDA/ROCm/SYCL/Metal/CPU):** [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata) (`odce8-q4lite` branch)
+- **Strata Inference Fork (`.strata v1.1` & `v2` — Dense, MoE, DeepSeek MLA, Qwen4; CUDA/ROCm/SYCL/Metal/CPU):** [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata) (`odce8-q4lite` branch)
 - **Strata Models (Hugging Face):** [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata)
 - **Pre-Quantized Models (Hugging Face Collection):** [`mhndayesh/octaquanta`](https://huggingface.co/collections/mhndayesh/octaquanta) *(one repository per base model holding all its OctaQuanta variants)*
 - **Quantization & GGUF Export Toolkit:** [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta) *(companion Python package — kept separate so this C/C++/HIP/CUDA fork stays lean and easy to rebase onto upstream `ggml-org/llama.cpp`)*
@@ -40,9 +40,9 @@ It works generically across **Dense and Mixture-of-Experts (MoE)** LLM architect
 
 Standard scalar quantization rounds each weight individually. OctaQuanta jointly quantizes **8-dimensional weight vectors** on the **E8 lattice**, which has the densest sphere packing in 8 dimensions:
 
-1. **Kronecker Randomized Hadamard Transform (`RHT`)**
+1. **Block-256 & Kronecker Randomized Hadamard Transform (`RHT`)**
    - Applies an orthogonal sign flip + fast Hadamard transform (`O(d log d)`, zero extra weight matrix) to spread outlier coordinates evenly across each weight block.
-   - Supported dimensions: any positive integer `d = m × 2^k` where `m ∈ {1, 3}` (enforced consistently across forward and inverse transforms in both CPU and GPU backends).
+   - Supports **Block-256 RHT** (`odce8.rht_block_size = 256`, any dim divisible by 256) and legacy full-dim `d = m × 2^k` where `m ∈ {1, 3}` consistently across forward/inverse transforms on CPU, CUDA, and HIP.
 2. **8D Lattice & Trellis Vector Quantization**
    - **Tier 1 (`E8` Voronoi):** `ODCE8_3B` (`44`, `3.03125 bpw`, `194 B/512 w`), `ODCE8_2B` (`45`, `2.03125 bpw`, `130 B/512 w`), and `ODCE8_3B_128` (`46`, `3.125 bpw`, `50 B/128 w` with fused 128-pt inverse RHT on CPU decode).
    - **Tier 2 (Gaussian-Matched, `QK=256` with `fp16 D + 4× u8` per-64 sub-scales):**
@@ -63,14 +63,15 @@ Standard scalar quantization rounds each weight individually. OctaQuanta jointly
 
 ---
 
-## Architecture-General Integration
+## Architecture-General Integration (`T-028`)
 
-No model-specific edits are required to run a new architecture with OctaQuanta weights:
+No model-specific edits are required to run a new architecture with OctaQuanta weights. Quantize any supported **Dense (`llama`, `mistral`, `qwen2`, `smollm3`, `qwen3`, `gemma2`, `gemma3`), MoE (`qwen3_moe`, `mixtral`, `qwen4exp`), or DeepSeek MLA (`deepseek_v2`, `deepseek_v3`)** checkpoint with `octaquanta-quantize` in [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta):
 
-- **Dynamic RHT signs (`src/llama-model.cpp`):** `load_tensors_odce8()` scans GGUF metadata and loads *every* `odce8.rht_signs.<dim>` KV array present (any supported dimension `d`).
+- **Block-256 RHT & GeGLU (`src/llama-model.cpp`, `src/llama-graph.cpp`, `ggml/src/ggml-cuda/odce8.cu`, `ggml/src/ggml-cpu/ops.cpp`):** Reads `odce8.rht_block_size` (`0` = legacy full-dim, `256` = Block-256 Hadamard) and dispatches SwiGLU or GeGLU (`LLM_FFN_GELU`) via `ggml_odce8_rht_ext` / `ggml_odce8_rht_act_rht`.
+- **Dynamic RHT signs (`src/llama-model.cpp`):** `load_tensors_odce8()` scans GGUF metadata and loads *every* `odce8.rht_signs.<dim>` KV array present (normalized per unique device `buft` + `dev_output` + CPU).
 - **Thread-safe Engram signs (`ggml/src/ggml-quants.c`):** `odce8.engram_rht_signs` is reference-counted across loaded models, rejecting conflicting sign vectors instead of corrupting an already-loaded model.
 - **Automatic `H-SVD` residuals (`src/llama-model.cpp`):** `create_tensor()` automatically attaches `<weight>.odc_a` / `<weight>.odc_b` whenever present on any `ODCE8_3B` or `ODCE8_2B` 2D projection.
-- **Automatic mixed `2B`/`3B` MoE experts (`src/llama-model.cpp`, `src/llama-graph.cpp`):** `create_tensor()` automatically detects `.weight_2b` alongside `ffn_{gate,up,down}_exps.weight`, and the shared `build_moe_ffn()` path dispatches fused `ODCE8` MoE kernels (using a 1-launch fused softmax router fast-path when eligible, or the architecture's standard gating/grouping/biases otherwise).
+- **Automatic mixed `2B`/`3B` MoE experts (`src/llama-model.cpp`, `src/llama-graph.cpp`):** `create_tensor()` automatically detects `.weight_2b` alongside `ffn_{gate,up,down}_exps.weight`, and the shared `build_moe_ffn()` path dispatches fused `ODCE8` MoE kernels (with LoRA adapter and `cur_rot` guards, using a 1-launch fused softmax router fast-path when eligible or the architecture's standard gating/grouping/biases otherwise).
 - **Full LoRA compatibility (`src/llama-graph.cpp`):** `build_lora_mm()` applies active LoRA adapters on top of the base `ODCE8` (+ `H-SVD`) output using the unrotated input.
 
 ---
