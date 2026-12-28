@@ -105,12 +105,12 @@ The published **`Qwen4-35B-A3B`** Tier 2 (`v5`) suite lives at [`mhndayesh/Qwen4
 
 ## 1-Click Prebuilt Release & Auto-Detect Launcher
 
-No compiler required on Windows — grab the latest release from **[GitHub Releases](https://github.com/mhndayesh/octaquanta-llama.cpp/releases)**:
+No compiler required on Windows — grab the latest release from **[GitHub Releases (`v0.4.0`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.4.0)**:
 
 | Asset | Target Hardware | Contents |
 | --- | --- | --- |
-| `octaquanta-llama-*-win-x64-rocm-gfx1201.zip` | AMD Radeon RX 9070 / 9070 XT (`gfx1201`) | `bin/rocm/` (with bundled ROCm runtime DLLs) + `bin/cpu/` AVX2 fallback + 1-click launcher |
-| `octaquanta-llama-*-win-x64-cpu-avx2.zip` | Universal Windows x86-64 CPU (AVX2) | `bin/cpu/` + 1-click launcher |
+| `octaquanta-llama-v0.4.0-win-x64-rocm-rdna234.zip` | 9-arch AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`) | `bin/rocm/` (with bundled ROCm runtime DLLs) + `bin/cpu/` AVX2 fallback + 1-click launcher |
+| `octaquanta-llama-v0.4.0-win-x64-cpu-avx2.zip` | Universal Windows x86-64 CPU (AVX2) | `bin/cpu/` + 1-click launcher |
 
 1. Extract the zip anywhere.
 2. Double-click **`Start-OctaQuanta-Chat.bat`**.
