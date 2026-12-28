@@ -83,14 +83,18 @@ The published **`Qwen4-35B-A3B`** Tier 2 (`v5`) suite lives at [`mhndayesh/Qwen4
 
 ![octaquanta-llama.cpp Speed Benchmarks](assets/bench_llamacpp_speed.png)
 
-### Quick Variant Picker (`v5`)
-- **`qwen4_v5_e8p12` (`12.49 GB` / `12.21 GB` `_mtp25` s1, 1× 16 GB):** Smallest & fastest (**`98.4–98.8 t/s`** plain, **`100.2 t/s`** `MTP(2)` `Q5_K`, **`7.489`** WT2 PPL).
-- **`qwen4_v5_mix_e8p12_qtip30` (`14.34 GB` / `14.06 GB` `_mtp25` s1, 1× 16 GB):** Best all-rounder (**`94.9 t/s`** plain / `89.7 t/s` `_mtp25` @ `54.0%` accept, **`7.331`** WT2 PPL).
-- **`qwen4_v5_qtip25` (`14.51 GB` / `14.22 GB` `_mtp25` s1, 1× 16 GB):** Best single-GPU perplexity (**`7.299`** WT2 PPL, `+1.29%` vs FP8) & **`97.6 t/s`** `_mtp25` @ **`67.0%` accept**.
-- **`qwen4_v5_qtip30` (`16.52 GB` / `16.24 GB` `_mtp25` s1, 2× 16 GB `-sm layer`):** Near-FP8 quality (**`7.237`** WT2 PPL, **`+0.43%`** vs FP8; `73.7 t/s` plain / **`61.0 t/s`** `_mtp25` @ `63.5%` accept; Windows multi-GPU HIP Graph replay auto-disabled for clean output).
-- **`qwen4_v5_ultra` (`20.26 GB` s1 + `11.52 GB` s2, `ODCE8_S4K=50`, 2× 16 GB `-sm layer`):** **Beats Official FP8** (**`7.166`** WT2 PPL, **`-0.56%`** vs FP8; `83.6 t/s` `tg128` / `1,898 t/s` `pp512` / `81.2 t/s` MTP2).
-- **`qwen4_v5_ultra_lite` (`17.83 GB` s1, `QTIP-3.0 + S4_K`, 2× 16 GB `-sm layer`, *promoted*):** **Beats Official FP8** (**`7.199`** WT2 PPL, **`-0.11%`** vs FP8; `83.6 t/s` `tg128` / **`87.0 t/s` MTP2**).
-- **`qwen4_v5_fast_mix` (`14.06 GB` s1, `E8P12 + S4_K`, 1× 16 GB, *promoted*):** **Fastest 1× 16 GB GGUF** (**`109.9 t/s` MTP2** / `100.2 t/s` plain / **`1,982 t/s` `pp512`**, `7.374` PPL).
+![Usable 8K and 16K Real-Context Benchmarks](assets/bench_context_8k_16k.png)
+
+### Quick Variant Picker (`v5` — `v0.3.0` / `T-026` 9-Arch Fat Build)
+- **`qwen4_v5_e8p12` (`12.49 GB` / `12.21 GB` `_mtp25` s1, 1× 16 GB):** Smallest & fastest (**`102.8 t/s`** plain / `92.4` @ 8K / `88.6–90.5` @ 16K, **`7.4808`** WT2 PPL `q4_0`).
+- **`qwen4_v5_fast_mix` (`14.06 GB` s1, `E8P12 + S4_K`, 1× 16 GB, *promoted*):** **Fastest 1× 16 GB GGUF** (**`102.5 t/s`** plain / `91.8` @ 8K / `86.1` @ 16K; `109.9 t/s` MTP2; `7.3622` PPL `q8v4`).
+- **`qwen4_v5_mix_e8p12_qtip30` (`14.34 GB` / `14.06 GB` `_mtp25` s1, 1× 16 GB):** Balanced all-rounder (`96.8 t/s` plain / `88.1` @ 8K / `83.6` @ 16K, **`7.3119`** WT2 PPL `q8v4`).
+- **`qwen4_v5_qtip25` (`14.51 GB` / `14.22 GB` `_mtp25` s1, 1× 16 GB):** Best single-GPU perplexity (**`7.2809`** WT2 PPL `q8_0`, `94.8 t/s` plain / `87.6` @ 8K / `83.9` @ 16K; `105.5 t/s` `_mtp25`).
+- **`qwen4_v5_qtip30` (`16.52 GB` / `16.24 GB` `_mtp25` s1, 2× 16 GB `-sm layer`):** **Beats Official FP8** (**`7.1815`** WT2 PPL `q8v4`; `74.6` plain / `68.7` @ 8K / `63.1–66.4` @ 16K, `3,314` `pp16384`).
+- **`qwen4_v5_ultra_lite` (`17.83 GB` s1, `QTIP-3.0 + S4_K`, 2× 16 GB `-sm layer`, *promoted*):** Near-Ultra (`84.1` plain / `70.6` @ 8K / `70.9` @ 16K, `3,342` `pp16384`, **`7.2256`** PPL).
+- **`qwen4_v5_ultra` (`20.26 GB` s1 + `11.52 GB` s2, `ODCE8_S4K=50`, 2× 16 GB `-sm layer`):** **Best quality — beats Official FP8** (**`7.1689`** WT2 PPL `q8_0` / `7.1656` `f16` vs FP8 `7.2061`; `84.4` plain / `75.9` @ 8K / `72.5–73.9` @ 16K, **`3,434`** `pp16384`).
+
+- **Flash Attention KV (`T-026`):** All 10 valid `-fa 1 -ctk/-ctv` pairs verified (`f16`, `bf16`, `q8_0`, `q8_0-q4_0`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `f16-q8_0`, `q8_0-f16`). All 7 models passed `5/5` buried needles at 3K, 8K, and 16K (`0` echoes, `0` loops).
 
 - **Multi-GPU safety (`T-017` / `T-019`):** `odce8_rht_signs_by_buft` allocates one sign copy per device buffer type, and Windows ROCm multi-GPU HIP Graph replay is auto-disabled (`ODCE8_FORCE_MULTIGPU_GRAPHS=1` to override).
 
@@ -100,12 +104,12 @@ The published **`Qwen4-35B-A3B`** Tier 2 (`v5`) suite lives at [`mhndayesh/Qwen4
 
 ## 1-Click Prebuilt Release & Auto-Detect Launcher
 
-No compiler required on Windows — grab the latest release from **[GitHub Releases (`v0.2.0-v5`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.2.0-v5)** *(or `v0.1.0-experimental` prebuilt zip)*:
+No compiler required on Windows — grab the latest release from **[GitHub Releases](https://github.com/mhndayesh/octaquanta-llama.cpp/releases)**:
 
 | Asset | Target Hardware | Contents |
 | --- | --- | --- |
-| `octaquanta-llama-v0.1.0-win-x64-rocm-gfx1201.zip` | AMD Radeon RX 9070 / 9070 XT (`gfx1201`) | `bin/rocm/` (with bundled ROCm runtime DLLs) + `bin/cpu/` AVX2 fallback + 1-click launcher |
-| `octaquanta-llama-v0.1.0-win-x64-cpu-avx2.zip` | Universal Windows x86-64 CPU (AVX2) | `bin/cpu/` + 1-click launcher |
+| `octaquanta-llama-*-win-x64-rocm-gfx1201.zip` | AMD Radeon RX 9070 / 9070 XT (`gfx1201`) | `bin/rocm/` (with bundled ROCm runtime DLLs) + `bin/cpu/` AVX2 fallback + 1-click launcher |
+| `octaquanta-llama-*-win-x64-cpu-avx2.zip` | Universal Windows x86-64 CPU (AVX2) | `bin/cpu/` + 1-click launcher |
 
 1. Extract the zip anywhere.
 2. Double-click **`Start-OctaQuanta-Chat.bat`**.
@@ -155,7 +159,7 @@ cmake -S . -B build-hip-win -G Ninja ^
   -DGGML_HIP_GRAPHS=ON ^
   -DGGML_HIP_NO_VMM=ON ^
   -DGGML_CUDA_NO_PEER_COPY=ON ^
-  -DGGML_CUDA_FA_ALL_QUANTS=OFF ^
+  -DGGML_CUDA_FA_ALL_QUANTS=ON ^
   -DGGML_NATIVE=OFF ^
   -DLLAMA_BUILD_TESTS=OFF ^
   -DLLAMA_BUILD_EXAMPLES=ON ^

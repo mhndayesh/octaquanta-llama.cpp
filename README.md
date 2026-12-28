@@ -52,10 +52,10 @@ Works generically for **any Dense or MoE model** in `llama.cpp`:
 
 ### 1-Click Prebuilt Download (Windows) & Auto-Detect Launcher
 
-No compiler needed on Windows: download a zip from **[GitHub Releases (`v0.2.0-v5`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.2.0-v5)** *(or `v0.1.0-experimental` prebuilt zip)*, extract it, and double-click **`Start-OctaQuanta-Chat.bat`**:
+No compiler needed on Windows: download the latest zip from **[GitHub Releases](https://github.com/mhndayesh/octaquanta-llama.cpp/releases)**, extract it, and double-click **`Start-OctaQuanta-Chat.bat`**:
 
-- **`octaquanta-llama-v0.1.0-win-x64-rocm-gfx1201.zip`** — AMD Radeon RX 9070 / 9070 XT (`gfx1201`) + built-in CPU (AVX2) fallback
-- **`octaquanta-llama-v0.1.0-win-x64-cpu-avx2.zip`** — Universal x86-64 CPU (AVX2)
+- **`octaquanta-llama-*-win-x64-rocm-gfx1201.zip`** — AMD Radeon RX 9070 / 9070 XT (`gfx1201`) + built-in CPU (AVX2) fallback
+- **`octaquanta-llama-*-win-x64-cpu-avx2.zip`** — Universal x86-64 CPU (AVX2)
 
 The launcher automatically detects your CPU, RAM, and GPU, selects the best backend (`rocm` / `cuda` / `cpu`), lets you pick a local `.gguf` or download any `Qwen4-35B-A3B` Tier 2 (`v5`) variant directly from Hugging Face, applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `MTP(2)`, and `-ctk/-ctv q8_0` for `qwen4_v5_qtip30` on 16 GB GPUs), starts `llama-server`, and opens the Web Chat UI in your browser.
 
