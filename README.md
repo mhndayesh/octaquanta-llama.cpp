@@ -27,6 +27,10 @@ All published model repositories live in the **[`mhndayesh/octaquanta`](https://
 
 ![octaquanta-llama.cpp Speed Benchmarks](docs/assets/bench_llamacpp_speed.png)
 
+![Usable 8K and 16K Real-Context Benchmarks](docs/assets/bench_context_8k_16k.png)
+
+> **T-026 Flash Attention KV & 8K/16K Verification:** Vectorized `__align__(16)` `uint4` LUT loads (`odce8.cu`, `scratch_ops=0` on `gfx1030`/`gfx1100`/`gfx1201`) and compiled/verified all **10 valid Flash Attention KV pairs** (`f16`, `bf16`, `q8_0`, `q8_0-q4_0`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `f16-q8_0`, `q8_0-f16`). All 7 `v5` models passed **`5/5` buried needles at 3K, 8K (`7,135`-tok), and 16K (`14,855`-tok)** contexts (`0` echoes, `0` loops), with up to **`3,434 t/s` `pp16384`** (`q4_0` KV on `Ultra`). Full methodology, JSON & sanitized logs: [`OctaQuanta/audits/t026_logs/README.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t026_logs/README.md).
+
 ### What It Does & How It Works
 Instead of rounding each weight independently like standard scalar quantization, OctaQuanta quantizes weights in **8-dimensional lattice groups**:
 1. **Kronecker Randomized Hadamard Transform (`RHT`)** — a fast, matrix-free `O(d log d)` orthogonal rotation spreads outlier weights evenly across coordinates (supports any `m × 2^k` dim with `m ∈ {1, 3}`).

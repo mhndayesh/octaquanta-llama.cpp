@@ -1004,9 +1004,16 @@ static __device__ __forceinline__ void odce8_e8p12_decode_lane_i8(
 }
 
 static __device__ __forceinline__ void odce8_fill_qtip_lut(int8_t * s_qlut, int tid, int nt) {
-    const uint32_t * src = reinterpret_cast<const uint32_t *>(c_odce8_qtip_lut);
-    uint32_t * dst = reinterpret_cast<uint32_t *>(s_qlut);
-    for (int i = tid; i < 64; i += nt) dst[i] = src[i];
+    const uint4 * src = reinterpret_cast<const uint4 *>(c_odce8_qtip_lut);
+    uint4 * dst = reinterpret_cast<uint4 *>(s_qlut);
+    for (int i = tid; i < 16; i += nt) dst[i] = src[i];
+    __syncthreads();
+}
+
+static __device__ __forceinline__ void odce8_fill_e8p12_tab(uint32_t * s_tab, const uint32_t * e8p12_tab, int tid, int nt) {
+    const uint4 * src = reinterpret_cast<const uint4 *>(e8p12_tab);
+    uint4 * dst = reinterpret_cast<uint4 *>(s_tab);
+    for (int i = tid; i < 128; i += nt) dst[i] = src[i];
     __syncthreads();
 }
 
@@ -1153,8 +1160,7 @@ static __global__ void k_dequant_odce8_t2(
         int64_t nb) {
     __shared__ __align__(16) uint32_t s_tab[512];
     if constexpr (TYPE == 47) {
-        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
-        __syncthreads();
+        odce8_fill_e8p12_tab(s_tab, e8p12_tab, threadIdx.x, blockDim.x);
     } else if constexpr (TYPE == 48 || TYPE == 49) {
         odce8_fill_qtip_lut(reinterpret_cast<int8_t *>(s_tab), threadIdx.x, blockDim.x);
     }
@@ -1366,8 +1372,7 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_mul_mat_vec_q8(
         int M, int K) {
     __shared__ __align__(16) uint32_t s_tab[512];
     if constexpr (TYPE == 47) {
-        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
-        __syncthreads();
+        odce8_fill_e8p12_tab(s_tab, e8p12_tab, threadIdx.x, blockDim.x);
     } else if constexpr (TYPE == 49) {
         odce8_fill_qtip_lut(reinterpret_cast<int8_t *>(s_tab), threadIdx.x, blockDim.x);
     }
@@ -1395,8 +1400,7 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_mul_mat_vec(
         int M, int K) {
     __shared__ __align__(16) uint32_t s_tab[512];
     if constexpr (TYPE == 47) {
-        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
-        __syncthreads();
+        odce8_fill_e8p12_tab(s_tab, e8p12_tab, threadIdx.x, blockDim.x);
     } else if constexpr (TYPE == 49) {
         odce8_fill_qtip_lut(reinterpret_cast<int8_t *>(s_tab), threadIdx.x, blockDim.x);
     }
@@ -3766,8 +3770,7 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_mul_mat_wmma_i8(
 #if defined(AMD_WMMA_AVAILABLE)
     __shared__ __align__(16) uint32_t s_tab[512];
     if constexpr (TYPE == 47) {
-        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
-        __syncthreads();
+        odce8_fill_e8p12_tab(s_tab, e8p12_tab, threadIdx.x, blockDim.x);
     } else if constexpr (TYPE == 48 || TYPE == 49) {
         odce8_fill_qtip_lut(reinterpret_cast<int8_t *>(s_tab), threadIdx.x, blockDim.x);
     }
@@ -3853,15 +3856,14 @@ static __global__ void __launch_bounds__(256) k_odce8_t2_mul_mat_dp4a_tiled(
         const uint32_t * __restrict__ e8p12_tab,
         float          * __restrict__ dst,
         int M, int K, int T, int nsb) {
-    __shared__ uint32_t s_tab[512];
+    __shared__ __align__(16) uint32_t s_tab[512];
     __shared__ uint32_t s_xq[16][64];   // [tok][lane * 2 + w] -> 256 int8s = 64 u32s (4 KiB)
     __shared__ float    s_xs[16][4];    // [tok][g 0..3] (256 B)
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     if constexpr (TYPE == 47) {
-        for (int i = tid; i < 512; i += 256) s_tab[i] = e8p12_tab[i];
-        __syncthreads();
+        odce8_fill_e8p12_tab(s_tab, e8p12_tab, tid, 256);
     } else if constexpr (TYPE == 48 || TYPE == 49) {
         odce8_fill_qtip_lut(reinterpret_cast<int8_t *>(s_tab), tid, 256);
     }
@@ -4278,10 +4280,9 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_moe_gate_up(
         const uint32_t * __restrict__ e8p12_tab,
         float * __restrict__ gu_out,
         int n_hot, int H, int I, int K, int T, int id_stride, int id_offset) {
-    __shared__ uint32_t s_tab[512];
+    __shared__ __align__(16) uint32_t s_tab[512];
     if (e8p12_tab) {
-        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
-        __syncthreads();
+        odce8_fill_e8p12_tab(s_tab, e8p12_tab, threadIdx.x, blockDim.x);
     }
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -4312,10 +4313,9 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_moe_down_accum(
         const uint32_t * __restrict__ e8p12_tab,
         float * __restrict__ out,
         int n_hot, int H, int I, int K, int id_stride, int id_offset, int wt_stride, int wt_offset) {
-    __shared__ uint32_t s_tab[512];
+    __shared__ __align__(16) uint32_t s_tab[512];
     if (e8p12_tab) {
-        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
-        __syncthreads();
+        odce8_fill_e8p12_tab(s_tab, e8p12_tab, threadIdx.x, blockDim.x);
     }
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -4419,8 +4419,7 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_moe_down_q8_t(
     __shared__ __align__(16) uint32_t s_tab[NEED_E12 ? 512 : 1];
     __shared__ __align__(16) int8_t   s_qlut[NEED_Q30 ? 256 : 16];
     if constexpr (NEED_E12) {
-        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
-        __syncthreads();
+        odce8_fill_e8p12_tab(s_tab, e8p12_tab, threadIdx.x, blockDim.x);
     }
     if constexpr (NEED_Q30) {
         odce8_fill_qtip_lut(s_qlut, threadIdx.x, blockDim.x);
@@ -4491,10 +4490,9 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_moe_gate_up_decode_q8(
     }
     const bool is_cold = (e >= n_hot && g2 != nullptr);
     const int wt = is_cold ? (is_up ? tu2 : tg2) : (is_up ? tu3 : tg3);
-    __shared__ uint32_t s_tab[512];
+    __shared__ __align__(16) uint32_t s_tab[512];
     if (wt == 47 && e8p12_tab != nullptr) {
-        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
-        __syncthreads();
+        odce8_fill_e8p12_tab(s_tab, e8p12_tab, threadIdx.x, blockDim.x);
     }
     if (row >= I) return;
     const int slot_e = is_cold ? (e - n_hot) : e;
@@ -4525,10 +4523,9 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_moe_down_accum_decode_q
         const uint32_t * __restrict__ e8p12_tab,
         float * __restrict__ out,
         int n_hot, int H, int I, int K, int id_stride, int id_offset, int wt_stride, int wt_offset) {
-    __shared__ uint32_t s_tab[512];
+    __shared__ __align__(16) uint32_t s_tab[512];
     if ((td3 == 47 || (d2 != nullptr && td2 == 47)) && e8p12_tab != nullptr) {
-        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
-        __syncthreads();
+        odce8_fill_e8p12_tab(s_tab, e8p12_tab, threadIdx.x, blockDim.x);
     }
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -4587,8 +4584,7 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_moe_gate_up_wmma_i8(
     const bool is_cold = (WT_FIXED == 0) && (e >= n_hot && g2 != nullptr);
     const int wt = (WT_FIXED != 0) ? WT_FIXED : (is_cold ? (is_up ? tu2 : tg2) : (is_up ? tu3 : tg3));
     if constexpr (WT_FIXED == 47) {
-        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
-        __syncthreads();
+        odce8_fill_e8p12_tab(s_tab, e8p12_tab, threadIdx.x, blockDim.x);
     } else if constexpr (WT_FIXED == 48 || WT_FIXED == 49) {
         odce8_fill_qtip_lut(reinterpret_cast<int8_t *>(s_tab), threadIdx.x, blockDim.x);
     } else if constexpr (WT_FIXED == 0) {
@@ -4703,8 +4699,7 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_moe_down_wmma_i8(
     const bool is_cold = (WT_FIXED == 0) && (e >= n_hot && d2 != nullptr);
     const int wt = (WT_FIXED != 0) ? WT_FIXED : (is_cold ? td2 : td3);
     if constexpr (WT_FIXED == 47) {
-        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_tab[i] = e8p12_tab[i];
-        __syncthreads();
+        odce8_fill_e8p12_tab(s_tab, e8p12_tab, threadIdx.x, blockDim.x);
     } else if constexpr (WT_FIXED == 48 || WT_FIXED == 49) {
         odce8_fill_qtip_lut(reinterpret_cast<int8_t *>(s_tab), threadIdx.x, blockDim.x);
     } else if constexpr (WT_FIXED == 0) {
@@ -4815,7 +4810,7 @@ static __global__ void __launch_bounds__(256) k_odce8_t2_moe_gate_up_grouped(
     const int e = blockIdx.y;
     const int beg = exp_offsets[e], end = exp_offsets[e + 1];
     if (beg >= end) return;
-    __shared__ uint32_t s_tab[512];
+    __shared__ __align__(16) uint32_t s_tab[512];
     __shared__ uint32_t s_xq[16][64];
     __shared__ float    s_xs[16][4];
     const int tid  = threadIdx.x;
@@ -4825,8 +4820,7 @@ static __global__ void __launch_bounds__(256) k_odce8_t2_moe_gate_up_grouped(
     const bool is_cold = (e >= n_hot && g2 != nullptr);
     const int wt = is_cold ? (is_up ? tu2 : tg2) : (is_up ? tu3 : tg3);
     if (wt == 47 && e8p12_tab) {
-        for (int i = tid; i < 512; i += 256) s_tab[i] = e8p12_tab[i];
-        __syncthreads();
+        odce8_fill_e8p12_tab(s_tab, e8p12_tab, tid, 256);
     } else if (wt == 48 || wt == 49) {
         odce8_fill_qtip_lut(reinterpret_cast<int8_t *>(s_tab), tid, 256);
     }
@@ -4895,7 +4889,7 @@ static __global__ void __launch_bounds__(256) k_odce8_t2_moe_down_grouped(
     const int e = blockIdx.y;
     const int beg = exp_offsets[e], end = exp_offsets[e + 1];
     if (beg >= end) return;
-    __shared__ uint32_t s_tab[512];
+    __shared__ __align__(16) uint32_t s_tab[512];
     __shared__ uint32_t s_xq[16][64];
     __shared__ float    s_xs[16][4];
     const int tid  = threadIdx.x;
@@ -4904,8 +4898,7 @@ static __global__ void __launch_bounds__(256) k_odce8_t2_moe_down_grouped(
     const bool is_cold = (e >= n_hot && d2 != nullptr);
     const int wt = is_cold ? td2 : td3;
     if (wt == 47 && e8p12_tab) {
-        for (int i = tid; i < 512; i += 256) s_tab[i] = e8p12_tab[i];
-        __syncthreads();
+        odce8_fill_e8p12_tab(s_tab, e8p12_tab, tid, 256);
     } else if (wt == 48 || wt == 49) {
         odce8_fill_qtip_lut(reinterpret_cast<int8_t *>(s_tab), tid, 256);
     }
