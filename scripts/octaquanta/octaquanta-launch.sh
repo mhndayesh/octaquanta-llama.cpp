@@ -130,13 +130,13 @@ echo "====================================================="
 echo "OS      : ${OS_NAME} (${CPU_CORES} threads, ${RAM_TOTAL_GB} GB RAM)"
 echo "GPU     : ${GPU_DESC} (${GPU_VRAM_GB} GB VRAM, count=${GPU_COUNT})"
 echo "Backend : ${BACKEND}"
-if [[ "$BACKEND" == "rocm" || "$BACKEND" == "cuda" ]]; then
+if [[ "$BACKEND" == "rocm" || "$BACKEND" == "cuda" || "$BACKEND" == "sycl" || "$BACKEND" == "metal" ]]; then
   if [[ "$GPU_VRAM_GB" -ge 22 ]] || ( [[ "$GPU_COUNT" -ge 2 ]] && [[ "$GPU_VRAM_GB" -ge 15 ]] ); then
-    echo "Rec     : qwen4_v5_ultra / qwen4_v5_qtip30 (best quality on >=22 GB or 2x 16 GB)"
+    echo "Rec     : qwen4_v5_ultra / qwen4_v5_qtip30 (MoE) or muse15_s4k (Dense, beats Meta INT4!)"
   elif [[ "$GPU_VRAM_GB" -ge 15 ]]; then
-    echo "Rec     : qwen4_v5_mix_e8p12_qtip30 or qwen4_v5_qtip25 (fits 1x 16 GB VRAM)"
+    echo "Rec     : muse15_s4k / muse15_e8p12 (Dense 30B) or qwen4_v5_mix_e8p12_qtip30 / qwen4_v5_qtip25 (MoE 35B)"
   elif [[ "$GPU_VRAM_GB" -gt 0 ]]; then
-    echo "Rec     : qwen4_v5_e8p12_mtp25 (smallest VRAM footprint for <=12 GB cards)"
+    echo "Rec     : muse15_e8p12 (7.96 GiB Dense) or qwen4_v5_e8p12_mtp25 (smallest VRAM footprint for <=12 GB cards)"
   fi
 fi
 
@@ -177,11 +177,18 @@ if [[ -z "$SERVER_BIN" ]]; then
   CMAKE_FLAGS=(-S "$ROOT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_EXAMPLES=ON -DLLAMA_BUILD_TESTS=OFF)
   case "$BACKEND" in
     rocm)
-      CMAKE_FLAGS+=(-DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON)
+      CMAKE_FLAGS+=(-DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON -DGGML_CUDA_FA_ALL_QUANTS=ON)
       [[ -n "$GFX_ARCH" ]] && CMAKE_FLAGS+=(-DAMDGPU_TARGETS="$GFX_ARCH")
       ;;
     cuda)
-      CMAKE_FLAGS+=(-DGGML_CUDA=ON)
+      CMAKE_FLAGS+=(-DGGML_CUDA=ON -DGGML_CUDA_FA_ALL_QUANTS=ON)
+      ;;
+    sycl)
+      if ! command -v icpx >/dev/null 2>&1 && [[ -f /opt/intel/oneapi/setvars.sh ]]; then
+        # shellcheck disable=SC1091
+        source /opt/intel/oneapi/setvars.sh --force >/dev/null
+      fi
+      CMAKE_FLAGS+=(-DGGML_SYCL=ON -DGGML_SYCL_F16=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx)
       ;;
     metal)
       CMAKE_FLAGS+=(-DGGML_METAL=ON)
@@ -202,8 +209,10 @@ fi
 if [[ -z "$MODEL" ]]; then
   mkdir -p "$MODELS_DIR"
   HF_BASE="https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF/resolve/main"
+  HF_MUSE_BASE="https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-GGUF/resolve/main"
   echo ""
-  echo "Select Qwen4-35B-A3B OctaQuanta Tier 2 (v5) variant to download (or pass --model /path/to.gguf):"
+  echo "Select OctaQuanta model variant to download (or pass --model /path/to.gguf):"
+  echo "  --- Qwen4-35B-A3B (MoE, Tier 2 v5) ---"
   echo "  [1] qwen4_v5_mix_e8p12_qtip30       (25.8 GB total, 14.3 GB s1 - best 1x 16 GB all-rounder, 7.331 PPL)"
   echo "  [2] qwen4_v5_e8p12                  (24.0 GB total, 12.5 GB s1 - fastest/smallest 1x 16 GB, 100.2 t/s MTP)"
   echo "  [3] qwen4_v5_qtip25                 (26.0 GB total, 14.5 GB s1 - best 1x 16 GB WT2 PPL 7.299)"
@@ -215,7 +224,14 @@ if [[ -z "$MODEL" ]]; then
   echo "  [9] qwen4_v5_ultra                  (31.8 GB total, 20.3 GB s1 - 4-bit S4_K, beats FP8 7.166 PPL, 24 GB+ / 2x 16 GB)"
   echo "  [10] qwen4_v5_fast_mix              (25.6 GB total, 14.1 GB s1 - E8P12+S4_K, fastest 1x 16 GB MTP 109.9 t/s, 7.374 PPL)"
   echo "  [11] qwen4_v5_ultra_lite            (29.3 GB total, 17.8 GB s1 - QTIP-3.0+S4_K, beats FP8 7.199 PPL, 87.0 t/s MTP2)"
-  read -r -p "Choice [1-11]: " CHOICE
+  echo "  --- Muse-Glimmer-1.5-30B (Dense, single-file e4l4 GGUF) ---"
+  echo "  [12] muse15_s4k                     (14.80 GB / 13.78 GiB - 4-bit S4_K, 6.776 PPL, beats Meta INT4!)"
+  echo "  [13] muse15_qtip30                  (11.68 GB / 10.87 GiB - QTIP-3.0, 6.952 PPL, 1x 16 GB)"
+  echo "  [14] muse15_qtip_mix                (10.94 GB / 10.19 GiB - 2.5/3.0 Mix, 7.044 PPL, 1x 16 GB)"
+  echo "  [15] muse15_qtip25                  (10.11 GB / 9.42 GiB  - QTIP-2.5, 7.251 PPL, 1x 16 GB)"
+  echo "  [16] muse15_e8p12                   (8.55 GB / 7.96 GiB   - E8P12 2-bit, fastest 1,250/44.2 t/s!)"
+  read -r -p "Choice [1-16]: " CHOICE
+  IS_SINGLE_FILE=0
   case "$CHOICE" in
     1) VAR="qwen4_v5_mix_e8p12_qtip30" ;;
     2) VAR="qwen4_v5_e8p12" ;;
@@ -228,34 +244,55 @@ if [[ -z "$MODEL" ]]; then
     9) VAR="qwen4_v5_ultra" ;;
     10) VAR="qwen4_v5_fast_mix" ;;
     11) VAR="qwen4_v5_ultra_lite" ;;
+    12) VAR="muse15_s4k"; IS_SINGLE_FILE=1 ;;
+    13) VAR="muse15_qtip30"; IS_SINGLE_FILE=1 ;;
+    14) VAR="muse15_qtip_mix"; IS_SINGLE_FILE=1 ;;
+    15) VAR="muse15_qtip25"; IS_SINGLE_FILE=1 ;;
+    16) VAR="muse15_e8p12"; IS_SINGLE_FILE=1 ;;
     *) echo "Invalid choice" >&2; exit 1 ;;
   esac
   DEST="${MODELS_DIR}/${VAR}"
   mkdir -p "$DEST"
-  for s in 00001-of-00002 00002-of-00002; do
-    FILE="${VAR}-${s}.gguf"
-    curl -L -C - --fail --progress-bar -o "${DEST}/${FILE}" "${HF_BASE}/${VAR}/${FILE}"
-  done
-  MODEL="${DEST}/${VAR}-00001-of-00002.gguf"
+  if [[ "$IS_SINGLE_FILE" -eq 1 ]]; then
+    FILE="${VAR}.gguf"
+    curl -L -C - --fail --progress-bar -o "${DEST}/${FILE}" "${HF_MUSE_BASE}/${FILE}"
+    MODEL="${DEST}/${FILE}"
+  else
+    for s in 00001-of-00002 00002-of-00002; do
+      FILE="${VAR}-${s}.gguf"
+      curl -L -C - --fail --progress-bar -o "${DEST}/${FILE}" "${HF_BASE}/${VAR}/${FILE}"
+    done
+    MODEL="${DEST}/${VAR}-00001-of-00002.gguf"
+  fi
 fi
 
 ARGS=(-m "$MODEL" -c "$CTX" --host 127.0.0.1 --port "$PORT")
+MODEL_LC="$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]')"
 if [[ "$BACKEND" == "cpu" ]]; then
   ARGS+=(-ngl 0 --no-repack -t "$CPU_CORES")
   echo "[OctaQuanta] Running CPU fallback (-ngl 0 --no-repack). Guide: docs/AGENT_SETUP.md"
-elif [[ "$BACKEND" == "metal" ]] || [[ "$BACKEND" == "sycl" ]] || [[ "$BACKEND" == "vulkan" ]]; then
+elif [[ "$BACKEND" == "vulkan" ]]; then
   ARGS+=(-ngl 0 --no-repack -t "$CPU_CORES")
-  echo "[OctaQuanta Note] Native ODCE8 GPU kernels in octaquanta-llama.cpp target AMD ROCm/HIP and NVIDIA CUDA."
-  echo "[OctaQuanta Note] For native Apple Silicon Metal or Intel Arc SYCL GPU speed, use https://github.com/mhndayesh/octaquanta-Strata (odce8-q4lite)."
-  echo "[OctaQuanta Note] Falling back to CPU (-ngl 0 --no-repack) here. Guide: docs/AGENT_SETUP.md"
+  echo "[OctaQuanta Note] Native ODCE8 GPU kernels target AMD ROCm/HIP, NVIDIA CUDA, Apple Silicon Metal, and Intel Arc SYCL."
+  echo "[OctaQuanta Note] Falling back to CPU (-ngl 0 --no-repack) for Vulkan. Guide: docs/AGENT_SETUP.md"
+elif [[ "$BACKEND" == "metal" ]] || [[ "$BACKEND" == "sycl" ]]; then
+  ARGS+=(-ngl "$NGL" --flash-attn on)
+  if [[ "$MODEL_LC" == *"qwen4"* ]] && [[ "$NO_MTP" -eq 0 ]]; then
+    ARGS+=(--spec-type draft-mtp --spec-draft-n-max 2)
+  fi
+  echo "[OctaQuanta] Native ODCE8 ${BACKEND} kernels enabled (host-emulated parity verified & CI-wired; pass --backend cpu for CPU fallback). Guide: docs/AGENT_SETUP.md"
 else
   ARGS+=(-ngl "$NGL" --flash-attn on)
   export ODCE8_HOT_CACHE_MB="${ODCE8_HOT_CACHE_MB:-auto}"
   export ODCE8_TIERED_HEAD="${ODCE8_TIERED_HEAD:-32768}"
   export ODCE8_MTP_HEAD_Q4="${ODCE8_MTP_HEAD_Q4:-1}"
-  MODEL_LC="$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]')"
+  export ODCE8_AUTOTUNE="${ODCE8_AUTOTUNE:-auto}"
+  IS_MUSE15=0
+  if [[ "$MODEL_LC" == *"muse15"* || "$MODEL_LC" == *"muse-glimmer"* || "$MODEL_LC" == *"muse_glimmer"* ]]; then
+    IS_MUSE15=1
+  fi
   IS_LARGE=0
-  if [[ "$MODEL_LC" == *"oq3_hq"* || "$MODEL_LC" == *"ultra"* ]] || ( [[ "$MODEL_LC" == *"qtip30"* ]] && [[ "$MODEL_LC" != *"mix_e8p12_qtip30"* ]] ); then
+  if [[ "$IS_MUSE15" -eq 0 ]] && ( [[ "$MODEL_LC" == *"oq3_hq"* || "$MODEL_LC" == *"ultra"* ]] || ( [[ "$MODEL_LC" == *"qtip30"* ]] && [[ "$MODEL_LC" != *"mix_e8p12_qtip30"* ]] ) ); then
     IS_LARGE=1
   fi
   VIS_ENV_VAL=""
@@ -301,7 +338,7 @@ else
   if [[ "$MODEL_LC" == *"qwen4"* ]] && [[ "$NO_MTP" -eq 0 ]]; then
     ARGS+=(--spec-type draft-mtp --spec-draft-n-max 2)
   fi
-  echo "[OctaQuanta] Auto-optimizations: HOT_CACHE=${ODCE8_HOT_CACHE_MB}, TIERED_HEAD=${ODCE8_TIERED_HEAD} (S-004), MTP_HEAD_Q4=${ODCE8_MTP_HEAD_Q4} (S-005). Override any with =0. Guide: docs/AGENT_SETUP.md"
+  echo "[OctaQuanta] Auto-optimizations: HOT_CACHE=${ODCE8_HOT_CACHE_MB}, TIERED_HEAD=${ODCE8_TIERED_HEAD} (S-004), MTP_HEAD_Q4=${ODCE8_MTP_HEAD_Q4} (S-005), AUTOTUNE=${ODCE8_AUTOTUNE}. Override any with =0. Guide: docs/AGENT_SETUP.md"
 fi
 
 echo "Binary  : ${SERVER_BIN:-<to-be-built>}"

@@ -22,6 +22,8 @@ All published model repositories live in the **[`mhndayesh/octaquanta`](https://
 | --- | --- | --- | --- | --- |
 | **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | GGUF (`llama.cpp`) | 7 Tier 2 (`v5`) variants (11 folders: 4×2 + `fast_mix`, `ultra_lite`, `ultra`) | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) |
 | **`Qwen4-35B-A3B`** | MoE (`35B-A3B`) | Strata (`.strata v1.1` & `v2`) | 7 Tier 2 (`v5`) `.strata` variants (incl. `fast_mix`, `ultra_lite`, `ultra`) + shared PLE & MTP *(pairs with [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata))* | [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) |
+| **`Muse-Glimmer-1.5-30B`** | Dense (`30B`) | GGUF (`llama.cpp`) | 5 `e4l4` variants (`s4k`, `qtip30`, `qtip_mix`, `qtip25`, `e8p12`) + `mmproj-F16` | [`mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-GGUF) |
+| **`Muse-Glimmer-1.5-30B`** | Dense (`30B`) | Strata (`.strata v2`) | 5 `.strata v2` variants (`s4k`, `qtip30`, `qtip_mix`, `qtip25`, `e8p12`) + tokenizer/config | [`mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata) |
 
 ![Qwen4-35B-A3B Quality vs Size](docs/assets/bench_quality_vs_size.png)
 
@@ -38,11 +40,11 @@ Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT
 | Variant (`e4l4`) | Size (GiB) | WikiText-2 `60×512` PPL | 1-GPU `pp512 / tg128` | 2-GPU `pp2048 / tg128` (`-sm layer -ts 1/1`) |
 | --- | :---: | :---: | :---: | :---: |
 | **Meta Official `INT4-Q4_K`** | `14.60` | `6.8444` | `1,494.0 / 37.7` | `2,173.2 / 31.2` |
-| **`muse15_s4k`** | **`13.77`** (`-0.83`) | **`6.7764`** *(beats Meta!)* | `1,126.3 / 37.0` | `1,680.1 / 30.0` |
-| **`muse15_qtip30`** | `10.86` (`-3.74`) | `6.9520` | `1,008.8 / 23.2` | `1,507.0 / 20.7` |
-| **`muse15_qtip_mix`** | `10.18` (`-4.42`) | `7.0435` | `1,014.3 / 25.4` | `1,512.0 / 22.2` |
-| **`muse15_qtip25`** | `9.41` (`-5.19`) | `7.2505` | `1,016.9 / 28.4` | `1,511.9 / 23.6` |
-| **`muse15_e8p12`** | **`7.95`** (`-6.65`) | `8.0740` | **`1,250.5 / 44.2`** (`+17.2%` vs Meta) | `1,753.4 / 39.3` (`+25.8%` vs Meta) |
+| **`muse15_s4k`** | **`13.78`** (`-0.82`) | **`6.7764`** *(beats Meta!)* | `1,126.3 / 37.0` | `1,680.1 / 30.0` |
+| **`muse15_qtip30`** | `10.87` (`-3.73`) | `6.9520` | `1,008.8 / 23.2` | `1,507.0 / 20.7` |
+| **`muse15_qtip_mix`** | `10.19` (`-4.41`) | `7.0435` | `1,014.3 / 25.4` | `1,512.0 / 22.2` |
+| **`muse15_qtip25`** | `9.42` (`-5.18`) | `7.2505` | `1,016.9 / 28.4` | `1,511.9 / 23.6` |
+| **`muse15_e8p12`** | **`7.96`** (`-6.64`) | `8.0740` | **`1,250.5 / 44.2`** (`+17.2%` vs Meta) | `1,753.4 / 39.3` (`+25.8%` vs Meta) |
 
 ![Muse-Glimmer-1.5-30B Size & Quality vs. Meta BF16 and INT4-Q4_K](docs/assets/muse15_quality_vs_size.png)
 
@@ -72,12 +74,12 @@ Works generically for **Dense (`llama`, `mistral`, `qwen2`, `smollm3`, `qwen3`, 
 
 ### 1-Click Prebuilt Download (Windows) & Auto-Detect Launcher
 
-No compiler needed on Windows: download the latest zip from **[GitHub Releases (`v0.4.0`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.4.0)**, extract it, and double-click **`Start-OctaQuanta-Chat.bat`**:
+No compiler needed on Windows: download the latest zip from **[GitHub Releases (`v0.5.0`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.5.0)**, extract it, and double-click **`Start-OctaQuanta-Chat.bat`**:
 
-- **`octaquanta-llama-v0.4.0-win-x64-rocm-rdna234.zip`** — 9-arch AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`) with bundled ROCm runtime DLLs + built-in CPU (AVX2) fallback
-- **`octaquanta-llama-v0.4.0-win-x64-cpu-avx2.zip`** — Universal x86-64 CPU (AVX2)
+- **`octaquanta-llama-v0.5.0-win-x64-rocm-rdna234.zip`** — 9-arch AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`) with bundled ROCm runtime DLLs + built-in CPU (AVX2) fallback
+- **`octaquanta-llama-v0.5.0-win-x64-cpu-avx2.zip`** — Universal x86-64 CPU (AVX2)
 
-The launcher automatically detects your CPU, RAM, and GPU, selects the best backend (`rocm` / `cuda` / `cpu`), lets you pick a local `.gguf` or download any `Qwen4-35B-A3B` Tier 2 (`v5`) variant directly from Hugging Face, applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `MTP(2)`, and `-ctk/-ctv q8_0` for `qwen4_v5_qtip30` on 16 GB GPUs), starts `llama-server`, and opens the Web Chat UI in your browser.
+The launcher automatically detects your CPU, RAM, and GPU, selects the best backend (`rocm` / `cuda` / `sycl` / `cpu`), lets you pick a local `.gguf` or download any **`Qwen4-35B-A3B`** Tier 2 (`v5`) or **`Muse-Glimmer-1.5-30B`** (`e4l4`) variant directly from Hugging Face, applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `ODCE8_AUTOTUNE=auto`, `-ub 512` for `Muse-Glimmer-1.5-30B` on Windows 16 GB WDDM, `MTP(2)` for `Qwen4`, and `-ctk/-ctv q8_0` for `qwen4_v5_qtip30` on 16 GB GPUs), starts `llama-server`, and opens the Web Chat UI in your browser.
 
 On Linux/macOS (or to build from source on Windows for NVIDIA CUDA / other AMD GPUs), use the auto-detect scripts in `scripts/octaquanta/`:
 

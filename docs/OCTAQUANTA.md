@@ -14,7 +14,8 @@ It works generically across **Dense and Mixture-of-Experts (MoE)** LLM architect
 ### Ecosystem Links
 - **Inference Runtime (this repo):** [`mhndayesh/octaquanta-llama.cpp`](https://github.com/mhndayesh/octaquanta-llama.cpp)
 - **Strata Inference Fork (`.strata v1.1` & `v2` — Dense, MoE, DeepSeek MLA, Qwen4; CUDA/ROCm/SYCL/Metal/CPU):** [`mhndayesh/octaquanta-Strata`](https://github.com/mhndayesh/octaquanta-Strata) (`odce8-q4lite` branch)
-- **Strata Models (Hugging Face):** [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata)
+- **Strata Models (Hugging Face):** [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-Strata) · [`mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata`](https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-Strata)
+- **GGUF Models (Hugging Face):** [`mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF) · [`mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-GGUF`](https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-GGUF)
 - **Pre-Quantized Models (Hugging Face Collection):** [`mhndayesh/octaquanta`](https://huggingface.co/collections/mhndayesh/octaquanta) *(one repository per base model holding all its OctaQuanta variants)*
 - **Quantization & GGUF Export Toolkit:** [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta) *(companion Python package — kept separate so this C/C++/HIP/CUDA fork stays lean and easy to rebase onto upstream `ggml-org/llama.cpp`)*
 - **AI Agent Setup Guide:** **[`docs/AGENT_SETUP.md`](AGENT_SETUP.md)** *(copy-paste prompt + cross-vendor decision tree for AMD, NVIDIA, Intel, Apple Silicon, and CPU)*
@@ -108,11 +109,11 @@ Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT
 | Variant (`e4l4`) | Size (GiB) | WikiText-2 `60×512` PPL | 1-GPU `pp512 / tg128` | 2-GPU `pp2048 / tg128` (`-sm layer -ts 1/1`) |
 | --- | :---: | :---: | :---: | :---: |
 | **Meta Official `INT4-Q4_K`** | `14.60` | `6.8444` | `1,494.0 / 37.7` | `2,173.2 / 31.2` |
-| **`muse15_s4k`** | **`13.77`** (`-0.83`) | **`6.7764`** *(beats Meta!)* | `1,126.3 / 37.0` | `1,680.1 / 30.0` |
-| **`muse15_qtip30`** | `10.86` (`-3.74`) | `6.9520` | `1,008.8 / 23.2` | `1,507.0 / 20.7` |
-| **`muse15_qtip_mix`** | `10.18` (`-4.42`) | `7.0435` | `1,014.3 / 25.4` | `1,512.0 / 22.2` |
-| **`muse15_qtip25`** | `9.41` (`-5.19`) | `7.2505` | `1,016.9 / 28.4` | `1,511.9 / 23.6` |
-| **`muse15_e8p12`** | **`7.95`** (`-6.65`) | `8.0740` | **`1,250.5 / 44.2`** (`+17.2%` vs Meta) | `1,753.4 / 39.3` (`+25.8%` vs Meta) |
+| **`muse15_s4k`** | **`13.78`** (`-0.82`) | **`6.7764`** *(beats Meta!)* | `1,126.3 / 37.0` | `1,680.1 / 30.0` |
+| **`muse15_qtip30`** | `10.87` (`-3.73`) | `6.9520` | `1,008.8 / 23.2` | `1,507.0 / 20.7` |
+| **`muse15_qtip_mix`** | `10.19` (`-4.41`) | `7.0435` | `1,014.3 / 25.4` | `1,512.0 / 22.2` |
+| **`muse15_qtip25`** | `9.42` (`-5.18`) | `7.2505` | `1,016.9 / 28.4` | `1,511.9 / 23.6` |
+| **`muse15_e8p12`** | **`7.96`** (`-6.64`) | `8.0740` | **`1,250.5 / 44.2`** (`+17.2%` vs Meta) | `1,753.4 / 39.3` (`+25.8%` vs Meta) |
 
 ![Muse-Glimmer-1.5-30B Size & Quality vs. Meta BF16 and INT4-Q4_K](assets/muse15_quality_vs_size.png)
 
@@ -122,16 +123,16 @@ Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT
 
 ## 1-Click Prebuilt Release & Auto-Detect Launcher
 
-No compiler required on Windows — grab the latest release from **[GitHub Releases (`v0.4.0`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.4.0)**:
+No compiler required on Windows — grab the latest release from **[GitHub Releases (`v0.5.0`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.5.0)**:
 
 | Asset | Target Hardware | Contents |
 | --- | --- | --- |
-| `octaquanta-llama-v0.4.0-win-x64-rocm-rdna234.zip` | 9-arch AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`) | `bin/rocm/` (with bundled ROCm runtime DLLs) + `bin/cpu/` AVX2 fallback + 1-click launcher |
-| `octaquanta-llama-v0.4.0-win-x64-cpu-avx2.zip` | Universal Windows x86-64 CPU (AVX2) | `bin/cpu/` + 1-click launcher |
+| `octaquanta-llama-v0.5.0-win-x64-rocm-rdna234.zip` | 9-arch AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`) | `bin/rocm/` (with bundled ROCm runtime DLLs) + `bin/cpu/` AVX2 fallback + 1-click launcher |
+| `octaquanta-llama-v0.5.0-win-x64-cpu-avx2.zip` | Universal Windows x86-64 CPU (AVX2) | `bin/cpu/` + 1-click launcher |
 
 1. Extract the zip anywhere.
 2. Double-click **`Start-OctaQuanta-Chat.bat`**.
-3. The launcher detects your CPU, RAM, and GPU, picks the best backend, lets you choose a local `.gguf` or download any `Qwen4-35B-A3B` Tier 2 (`v5`) variant from Hugging Face (`curl.exe -L -C -` with resume), applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `MTP(2)`, and `-ctk/-ctv q8_0` for `qwen4_v5_qtip30` on `<= 16.5 GiB` GPUs), waits for `/health`, and opens `http://127.0.0.1:8080` in your browser.
+3. The launcher detects your CPU, RAM, and GPU, picks the best backend, lets you choose a local `.gguf` or download any `Qwen4-35B-A3B` Tier 2 (`v5`) or `Muse-Glimmer-1.5-30B` (`e4l4`) variant from Hugging Face (`curl.exe -L -C -` with resume), applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `ODCE8_AUTOTUNE=auto`, `-ub 512` for `Muse-Glimmer-1.5-30B` on Windows 16 GB WDDM, `MTP(2)` for `Qwen4`, and `-ctk/-ctv q8_0` for `qwen4_v5_qtip30` on `<= 16.5 GiB` GPUs), waits for `/health`, and opens `http://127.0.0.1:8080` in your browser.
 
 For source builds (NVIDIA CUDA, older AMD `gfx*` arches, or Linux/macOS):
 - **Windows:** `scripts\octaquanta\octaquanta-build.ps1` (auto-detects VS2022/2019, CMake, Ninja, `nvcc`, or ROCm SDK)
@@ -201,6 +202,30 @@ cmake --build build --config Release --target llama-server llama-cli llama-bench
 ```
 
 *(On multi-GPU Windows WDDM setups, add `-DGGML_CUDA_NO_PEER_COPY=ON`.)*
+
+### Apple Silicon Metal (macOS — `T-032`)
+
+```bash
+cmake -S . -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=OFF \
+  -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
+cmake --build build-metal --target llama-server llama-cli llama-bench -j "$(sysctl -n hw.ncpu)"
+```
+
+*(Native `ggml-metal/kernels/odce8.metal` supports all 7 ODCE8 types `44..50` + all 6 ops + `32×32` `simdgroup_float8x8`. Host-emulated parity verified & CI-wired.)*
+
+### Intel Arc SYCL (Linux & Windows — oneAPI 2026.1, `T-032`)
+
+```bash
+source /opt/intel/oneapi/setvars.sh
+cmake -S . -B build-sycl -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_SYCL=ON -DGGML_SYCL_F16=ON \
+  -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+  -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
+cmake --build build-sycl --target llama-server llama-cli llama-bench -j "$(nproc)"
+```
+
+*(Native `ggml-sycl/odce8.{hpp,cpp}` supports all 7 ODCE8 types `44..50` + all 6 ops + SLM-tiled `32×32` GEMM. Host-emulated parity verified & CI-wired.)*
 
 ### Universal CPU (x86 / ARM)
 

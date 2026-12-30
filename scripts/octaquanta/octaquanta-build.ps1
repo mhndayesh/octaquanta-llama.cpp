@@ -4,10 +4,11 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("auto", "rocm", "cuda", "cpu")]
+    [ValidateSet("auto", "rocm", "cuda", "sycl", "cpu")]
     [string]$Backend = "auto",
     [string]$GfxArch = "",
     [switch]$FatBuild,
+    [switch]$DisableFaAllQuants,
     [int]$Jobs = 0,
     [switch]$DryRun
 )
@@ -74,6 +75,13 @@ foreach ($candidate in $rocmCandidates) {
     }
 }
 $nvcc = Find-Tool "nvcc.exe" @()
+$oneapiExtra = @()
+if ($env:ONEAPI_ROOT) {
+    $oneapiExtra += (Join-Path $env:ONEAPI_ROOT "compiler\latest\bin")
+}
+$oneapiExtra += "C:\Program Files (x86)\Intel\oneAPI\compiler\latest\bin"
+$icx  = Find-Tool "icx.exe"  @($oneapiExtra | ForEach-Object { Join-Path $_ "icx.exe" })
+$icpx = Find-Tool "icpx.exe" @($oneapiExtra | ForEach-Object { Join-Path $_ "icpx.exe" })
 
 function Get-AmdGfxArch([string]$GpuName) {
     if ($GpuName -match "MI355|MI350") { return "gfx950" }
@@ -193,10 +201,15 @@ if ($Backend -eq "auto") {
             $Backend = "rocm"
             break
         }
+        if ($g.Vendor -eq "Intel" -and $g.Name -match "Arc|Data Center|Flex|Max" -and $icx -and $icpx) {
+            $Backend = "sycl"
+            break
+        }
     }
     if ($Backend -eq "cpu") {
         if ($nvcc -and @($rankedGpus | Where-Object { $_.Vendor -eq "NVIDIA" }).Count -gt 0) { $Backend = "cuda" }
         elseif ($rocmRoot -and @($rankedGpus | Where-Object { $_.Vendor -eq "AMD" }).Count -gt 0) { $Backend = "rocm" }
+        elseif ($icx -and $icpx -and @($rankedGpus | Where-Object { $_.Vendor -eq "Intel" -and $_.Name -match "Arc|Data Center|Flex|Max" }).Count -gt 0) { $Backend = "sycl" }
     }
 }
 
@@ -243,11 +256,12 @@ switch ($Backend) {
         $cmakeArgs.Add("-DAMDGPU_TARGETS=$GfxArch")
         $cmakeArgs.Add("-DCMAKE_HIP_COMPILER_ROCM_ROOT=$rcRoot")
         $cmakeArgs.Add("-DCMAKE_HIP_FLAGS=--rocm-path=$rcRoot --rocm-device-lib-path=$bcDir")
+        $faAll = if ($DisableFaAllQuants) { "OFF" } else { "ON" }
         $cmakeArgs.Add("-DGGML_HIP=ON")
         $cmakeArgs.Add("-DGGML_HIP_GRAPHS=ON")
         $cmakeArgs.Add("-DGGML_HIP_NO_VMM=ON")
         $cmakeArgs.Add("-DGGML_CUDA_NO_PEER_COPY=ON")
-        $cmakeArgs.Add("-DGGML_CUDA_FA_ALL_QUANTS=OFF")
+        $cmakeArgs.Add("-DGGML_CUDA_FA_ALL_QUANTS=$faAll")
         $cmakeArgs.Add("-DGGML_NATIVE=OFF")
         $cmakeArgs.Add("-DBUILD_SHARED_LIBS=ON")
         $cmakeArgs.Add("-DLLAMA_BUILD_TESTS=OFF")
@@ -256,6 +270,7 @@ switch ($Backend) {
     }
     "cuda" {
         if (-not $nvcc) { throw "nvcc.exe not found. Install the NVIDIA CUDA Toolkit." }
+        $faAll = if ($DisableFaAllQuants) { "OFF" } else { "ON" }
         $buildDir = Join-Path $RepoRoot "build-cuda-win-rel"
         $cmakeArgs.Add("-S"); $cmakeArgs.Add($RepoRoot)
         $cmakeArgs.Add("-B"); $cmakeArgs.Add($buildDir)
@@ -263,6 +278,25 @@ switch ($Backend) {
         $cmakeArgs.Add("-DCMAKE_BUILD_TYPE=Release")
         $cmakeArgs.Add("-DGGML_CUDA=ON")
         $cmakeArgs.Add("-DGGML_CUDA_NO_PEER_COPY=ON")
+        $cmakeArgs.Add("-DGGML_CUDA_FA_ALL_QUANTS=$faAll")
+        $cmakeArgs.Add("-DBUILD_SHARED_LIBS=ON")
+        $cmakeArgs.Add("-DLLAMA_BUILD_TESTS=OFF")
+        $cmakeArgs.Add("-DLLAMA_BUILD_EXAMPLES=ON")
+        $cmakeArgs.Add("-DLLAMA_CURL=OFF")
+    }
+    "sycl" {
+        if (-not $icx -or -not $icpx) { throw "icx.exe / icpx.exe not found. Install Intel oneAPI DPC++ and source setvars.bat." }
+        $buildDir = Join-Path $RepoRoot "build-sycl-win-rel"
+        $icxPath  = $icx  -replace "\\", "/"
+        $icpxPath = $icpx -replace "\\", "/"
+        $cmakeArgs.Add("-S"); $cmakeArgs.Add($RepoRoot)
+        $cmakeArgs.Add("-B"); $cmakeArgs.Add($buildDir)
+        $cmakeArgs.Add("-G"); $cmakeArgs.Add("Ninja")
+        $cmakeArgs.Add("-DCMAKE_BUILD_TYPE=Release")
+        $cmakeArgs.Add("-DCMAKE_C_COMPILER=$icxPath")
+        $cmakeArgs.Add("-DCMAKE_CXX_COMPILER=$icpxPath")
+        $cmakeArgs.Add("-DGGML_SYCL=ON")
+        $cmakeArgs.Add("-DGGML_SYCL_F16=ON")
         $cmakeArgs.Add("-DBUILD_SHARED_LIBS=ON")
         $cmakeArgs.Add("-DLLAMA_BUILD_TESTS=OFF")
         $cmakeArgs.Add("-DLLAMA_BUILD_EXAMPLES=ON")

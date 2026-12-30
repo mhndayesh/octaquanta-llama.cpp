@@ -11,7 +11,7 @@
 [CmdletBinding()]
 param(
     [string]$Model = "",
-    [ValidateSet("auto", "rocm", "cuda", "cpu")]
+    [ValidateSet("auto", "rocm", "cuda", "sycl", "cpu")]
     [string]$Backend = "auto",
     [int]$Port = 8080,
     [int]$Ctx = 4096,
@@ -33,8 +33,39 @@ if (-not $ModelsDir) {
     $ModelsDir = Join-Path $RootDir "models"
 }
 
-$HF_BASE = "https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF/resolve/main"
+$HF_BASE      = "https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF/resolve/main"
+$HF_MUSE_BASE = "https://huggingface.co/mhndayesh/Muse-Glimmer-1.5-30B-OctaQuanta-GGUF/resolve/main"
 $HF_VARIANTS = @(
+    @{
+        Key    = "muse15_s4k"
+        RepoBase = $HF_MUSE_BASE
+        Label  = "muse15_s4k                      (14.80 GB / 13.78 GiB) - Muse-Glimmer-1.5-30B 4-bit S4_K (6.776 PPL, beats Meta INT4!)"
+        Shards = @("muse15_s4k.gguf")
+    },
+    @{
+        Key    = "muse15_qtip30" # gitleaks:allow
+        RepoBase = $HF_MUSE_BASE
+        Label  = "muse15_qtip30                   (11.68 GB / 10.87 GiB) - Muse-Glimmer-1.5-30B QTIP-3.0 (6.952 PPL, 1x 16 GB)"
+        Shards = @("muse15_qtip30.gguf")
+    },
+    @{
+        Key    = "muse15_qtip_mix" # gitleaks:allow
+        RepoBase = $HF_MUSE_BASE
+        Label  = "muse15_qtip_mix                 (10.94 GB / 10.19 GiB) - Muse-Glimmer-1.5-30B 2.5/3.0 Mix (7.044 PPL, 1x 16 GB)"
+        Shards = @("muse15_qtip_mix.gguf")
+    },
+    @{
+        Key    = "muse15_qtip25" # gitleaks:allow
+        RepoBase = $HF_MUSE_BASE
+        Label  = "muse15_qtip25                   (10.11 GB / 9.42 GiB)  - Muse-Glimmer-1.5-30B QTIP-2.5 (7.251 PPL, 1x 16 GB)"
+        Shards = @("muse15_qtip25.gguf")
+    },
+    @{
+        Key    = "muse15_e8p12"
+        RepoBase = $HF_MUSE_BASE
+        Label  = "muse15_e8p12                    (8.55 GB / 7.96 GiB)   - Muse-Glimmer-1.5-30B E8P12 2-bit (fastest 1,250/44.2 t/s!)"
+        Shards = @("muse15_e8p12.gguf")
+    },
     @{
         Key    = "qwen4_v5_mix_e8p12_qtip30"
         Label  = "qwen4_v5_mix_e8p12_qtip30       (25.8 GB total, 14.3 GB s1) - Best 1x 16 GB all-rounder (7.331 PPL)"
@@ -306,6 +337,13 @@ function Find-BackendServer([string]$Name) {
                 (Join-Path $RootDir "build-cuda-win\bin\llama-server.exe")
             )
         }
+        "sycl" {
+            $candidates = @(
+                (Join-Path $RootDir "bin\sycl\llama-server.exe"),
+                (Join-Path $RootDir "build-sycl-win-rel\bin\llama-server.exe"),
+                (Join-Path $RootDir "build-sycl-win\bin\llama-server.exe")
+            )
+        }
         "cpu" {
             $candidates = @(
                 (Join-Path $RootDir "bin\cpu\llama-server.exe"),
@@ -340,11 +378,13 @@ function Get-SourceBuildGfxArch([string]$ServerExe) {
 function Resolve-OctaQuantaBinary([object]$Hw, [string]$Requested) {
     $rocmExe = Find-BackendServer "rocm"
     $cudaExe = Find-BackendServer "cuda"
+    $syclExe = Find-BackendServer "sycl"
     $cpuExe  = Find-BackendServer "cpu"
 
     $amdGfx1201 = @($Hw.Gpus | Where-Object { $_.Vendor -eq "AMD" -and $_.GfxArch -eq "gfx1201" })
     $amdAny     = @($Hw.Gpus | Where-Object { $_.Vendor -eq "AMD" })
     $nvAny      = @($Hw.Gpus | Where-Object { $_.Vendor -eq "NVIDIA" })
+    $intelAny   = @($Hw.Gpus | Where-Object { $_.Vendor -eq "Intel" -and $_.Name -match "Arc|Data Center|Flex|Max" })
 
     if ($Requested -ne "auto") {
         $chosen = Find-BackendServer $Requested
@@ -354,6 +394,7 @@ function Resolve-OctaQuantaBinary([object]$Hw, [string]$Requested) {
         $gpuObj = $null
         if ($Requested -eq "rocm" -and $amdAny.Count -gt 0) { $gpuObj = $amdAny[0] }
         elseif ($Requested -eq "cuda" -and $nvAny.Count -gt 0) { $gpuObj = $nvAny[0] }
+        elseif ($Requested -eq "sycl" -and $intelAny.Count -gt 0) { $gpuObj = $intelAny[0] }
         return [PSCustomObject]@{
             Backend = $Requested
             Exe     = $chosen
@@ -413,10 +454,20 @@ function Resolve-OctaQuantaBinary([object]$Hw, [string]$Requested) {
             Note    = "Matched NVIDIA GPU with CUDA binary"
         }
     }
+    if ($intelAny.Count -gt 0 -and $syclExe) {
+        return [PSCustomObject]@{
+            Backend = "sycl"
+            Exe     = $syclExe
+            Gpu     = $intelAny[0]
+            Note    = "Matched Intel Arc/XPU GPU with SYCL binary (host-emulated parity verified & CI-wired)"
+        }
+    }
 
     $note = "Using universal CPU (AVX2) backend"
     if ($nvAny.Count -gt 0 -and -not $cudaExe) {
         $note = "NVIDIA GPU detected, but no CUDA binary is bundled in this ZIP; falling back to CPU (run scripts\octaquanta\octaquanta-build.ps1 from source for CUDA)."
+    } elseif ($intelAny.Count -gt 0 -and -not $syclExe) {
+        $note = "Intel Arc/XPU GPU detected, but no SYCL binary is bundled in this ZIP; falling back to CPU (run scripts\octaquanta\octaquanta-build.ps1 -Backend sycl from source for native Intel SYCL)."
     } elseif ($amdAny.Count -gt 0 -and -not $amdMatched) {
         $tgtLabel = if ($builtTargets) { $builtTargets } else { "none" }
         $note = "AMD GPU ($($amdAny[0].Name)) does not match ROCm build targets ($tgtLabel); falling back to CPU (run scripts\octaquanta\octaquanta-build.ps1 from source to target your GPU)."
@@ -475,12 +526,13 @@ function Invoke-HfVariantDownload([hashtable]$Variant) {
     if (-not $curl) {
         throw "curl.exe not found. Please download manually from https://huggingface.co/mhndayesh/Qwen4-35B-A3B-OctaQuanta-GGUF"
     }
+    $base = if ($Variant.ContainsKey("RepoBase") -and $Variant.RepoBase) { $Variant.RepoBase } else { $HF_BASE }
     $destFolder = Join-Path $ModelsDir $Variant.Key
     New-Item -ItemType Directory -Force -Path $destFolder | Out-Null
     Write-Host ""
     Write-Host "[Download] Fetching $($Variant.Key) into $destFolder ..." -ForegroundColor Cyan
     foreach ($rel in $Variant.Shards) {
-        $url  = "$HF_BASE/$rel"
+        $url  = "$base/$rel"
         $file = Split-Path -Leaf $rel
         $out  = Join-Path $destFolder $file
         Write-Host "  -> $file"
@@ -509,11 +561,11 @@ function Select-ModelPath([string]$ExplicitModel) {
         $vGb = [double]$resolved.Gpu.VramGb
         $dCnt = @($hw.Gpus | Where-Object { $_.Vendor -eq $resolved.Gpu.Vendor -and $_.VramGb -ge 4 }).Count
         $rec = if ($vGb -ge 22.0 -or ($dCnt -ge 2 -and $vGb -ge 15.0)) {
-            "qwen4_v5_ultra / qwen4_v5_qtip30 (best quality on >=22 GB or 2x 16 GB)"
+            "qwen4_v5_ultra / qwen4_v5_qtip30 (MoE) or muse15_s4k (Dense, beats Meta INT4!)"
         } elseif ($vGb -ge 14.5) {
-            "qwen4_v5_mix_e8p12_qtip30 or qwen4_v5_qtip25 (fits 1x 16 GB VRAM)"
+            "muse15_s4k / muse15_e8p12 (Dense 30B) or qwen4_v5_mix_e8p12_qtip30 / qwen4_v5_qtip25 (MoE 35B) - all fit 1x 16 GB VRAM"
         } else {
-            "qwen4_v5_e8p12_mtp25 (smallest VRAM footprint for <=12 GB cards)"
+            "muse15_e8p12 (7.96 GiB Dense) or qwen4_v5_e8p12_mtp25 (smallest VRAM footprint for <=12 GB cards)"
         }
         Write-Host ("[Recommended for your hardware] {0}" -f $rec) -ForegroundColor DarkCyan
     }
@@ -612,9 +664,15 @@ if ($resolved.Backend -eq "cpu") {
     $envVars["ODCE8_HOT_CACHE_MB"] = if ($env:ODCE8_HOT_CACHE_MB) { $env:ODCE8_HOT_CACHE_MB } else { "auto" }
     $envVars["ODCE8_TIERED_HEAD"]  = if ($env:ODCE8_TIERED_HEAD)  { $env:ODCE8_TIERED_HEAD }  else { "32768" }
     $envVars["ODCE8_MTP_HEAD_Q4"]  = if ($env:ODCE8_MTP_HEAD_Q4)  { $env:ODCE8_MTP_HEAD_Q4 }  else { "1" }
+    $envVars["ODCE8_AUTOTUNE"]     = if ($env:ODCE8_AUTOTUNE)     { $env:ODCE8_AUTOTUNE }     else { "auto" }
 
-    $isLargeModel = ($modelLeaf -match "OQ3_HQ|ultra" -or ($modelLeaf -match "qtip30" -and $modelLeaf -notmatch "mix_e8p12_qtip30"))
+    $isMuse15     = ($modelLeaf -match "muse15|muse.?glimmer")
+    $isLargeModel = (-not $isMuse15) -and ($modelLeaf -match "OQ3_HQ|ultra" -or ($modelLeaf -match "qtip30" -and $modelLeaf -notmatch "mix_e8p12_qtip30"))
     $gpuVramGb = if ($resolved.Gpu) { [double]$resolved.Gpu.VramGb } else { 0.0 }
+    if ($isMuse15 -and $gpuVramGb -gt 0 -and $gpuVramGb -le 16.5) {
+        $serverArgs.Add("-ub"); $serverArgs.Add("512")
+        Write-Host "[OctaQuanta] Muse-Glimmer-1.5-30B on <=16 GB Windows WDDM: setting -ub 512 to prevent WDDM eviction." -ForegroundColor Cyan
+    }
     $vendorGpus = @()
     $eligibleGpus = @()
     $visEnvName = ""
@@ -663,7 +721,7 @@ if ($resolved.Backend -eq "cpu") {
         $serverArgs.Add("--spec-type"); $serverArgs.Add("draft-mtp")
         $serverArgs.Add("--spec-draft-n-max"); $serverArgs.Add("2")
     }
-    Write-Host ("[OctaQuanta] Auto-optimizations: HOT_CACHE={0}, TIERED_HEAD={1} (S-004), MTP_HEAD_Q4={2} (S-005). Override any with =0. Guide: docs/AGENT_SETUP.md" -f $envVars["ODCE8_HOT_CACHE_MB"], $envVars["ODCE8_TIERED_HEAD"], $envVars["ODCE8_MTP_HEAD_Q4"]) -ForegroundColor Cyan
+    Write-Host ("[OctaQuanta] Auto-optimizations: HOT_CACHE={0}, TIERED_HEAD={1} (S-004), MTP_HEAD_Q4={2} (S-005), AUTOTUNE={3}. Override any with =0. Guide: docs/AGENT_SETUP.md" -f $envVars["ODCE8_HOT_CACHE_MB"], $envVars["ODCE8_TIERED_HEAD"], $envVars["ODCE8_MTP_HEAD_Q4"], $envVars["ODCE8_AUTOTUNE"]) -ForegroundColor Cyan
 }
 
 Write-Host ""
