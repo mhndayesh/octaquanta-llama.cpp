@@ -33,6 +33,9 @@ bool ggml_metal_op_mul_mat_use_fwht(const struct ggml_tensor * op, size_t max_tg
 }
 
 bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+    if (op->src[0]->type >= GGML_TYPE_ODCE8_3B && op->src[0]->type <= GGML_TYPE_ODCE8_S4K) {
+        return false;
+    }
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne11 = op->src[1]->ne[1];
 
@@ -42,6 +45,9 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
 }
 
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+    if (op->src[0]->type >= GGML_TYPE_ODCE8_3B && op->src[0]->type <= GGML_TYPE_ODCE8_S4K) {
+        return false;
+    }
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
     const int64_t ne21 = op->src[2]->ne[1];

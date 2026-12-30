@@ -151,7 +151,8 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(UPSCALE,         upscale)        \
     X(ARGSORT,         argsort)        \
     X(POOL,            pool)           \
-    X(MISC,            misc)
+    X(MISC,            misc)           \
+    X(ODCE8,           odce8)
 
 enum ggml_metal_lib_kind {
 #define X(e, s) GGML_METAL_LIB_##e,
@@ -1540,6 +1541,21 @@ static bool ggml_metal_supports_mul_mat_src1_prec(const struct ggml_tensor * op,
     return true;
 }
 
+static bool ggml_metal_is_odce8_type(enum ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_ODCE8_3B:
+        case GGML_TYPE_ODCE8_2B:
+        case GGML_TYPE_ODCE8_3B_128:
+        case GGML_TYPE_ODCE8_E8P12:
+        case GGML_TYPE_ODCE8_QTIP25:
+        case GGML_TYPE_ODCE8_QTIP30:
+        case GGML_TYPE_ODCE8_S4K:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool ggml_metal_supports_mul_mat_op(
         bool has_simdgroup_reduction,
         const struct ggml_tensor * op,
@@ -1548,6 +1564,12 @@ static bool ggml_metal_supports_mul_mat_op(
     if (!has_simdgroup_reduction ||
         op->src[0]->type == GGML_TYPE_PTQ1_0) {
         return false;
+    }
+
+    if (ggml_metal_is_odce8_type(op->src[0]->type)) {
+        return op->src[1]->type == GGML_TYPE_F32 &&
+               op->type == GGML_TYPE_F32 &&
+               ggml_is_contiguous(op->src[0]);
     }
 
     if (op->src[0]->type == GGML_TYPE_F8_E4M3) {
@@ -2002,6 +2024,32 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 default:
                     return false;
             }
+        case GGML_OP_ODCE8_RHT:
+            {
+                const int64_t dim = op->src[0]->ne[0];
+                const int32_t blk = ggml_get_op_params_i32(op, 1);
+                if (op->type != GGML_TYPE_F32 || op->src[0]->type != GGML_TYPE_F32) return false;
+                if (blk == 256) return has_simdgroup_reduction && dim > 0 && (dim % 256) == 0;
+                const int64_t p2 = dim > 0 ? (dim & -dim) : 0;
+                const int64_t m  = p2 > 0 ? (dim / p2) : 0;
+                return has_simdgroup_reduction && dim > 0 && (m == 1 || m == 3) && dim <= 8192;
+            }
+        case GGML_OP_ODCE8_RHT_SWIGLU_RHT:
+            {
+                const int64_t I   = op->src[0]->ne[0];
+                const int32_t blk = ggml_get_op_params_i32(op, 1);
+                if (op->type != GGML_TYPE_F32 || op->src[0]->type != GGML_TYPE_F32) return false;
+                if (blk == 256) return has_simdgroup_reduction && I > 0 && (I % 256) == 0;
+                return has_simdgroup_reduction && I > 0 && (I & (I - 1)) == 0 && I <= 4096;
+            }
+        case GGML_OP_ODCE8_MOE_GATE_UP:
+        case GGML_OP_ODCE8_MOE_DOWN_ACCUM:
+            return has_simdgroup_reduction && op->type == GGML_TYPE_F32 &&
+                   ggml_metal_is_odce8_type(op->src[0]->type);
+        case GGML_OP_ODCE8_MOE_ROUTER:
+            return has_simdgroup_reduction && op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_ODCE8_RHT_INV_ADD_HSVD:
+            return has_simdgroup_reduction && op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_DSV4_HC_COMB:
             return has_simdgroup_reduction &&
                 op->src[0]->type == GGML_TYPE_F32 &&

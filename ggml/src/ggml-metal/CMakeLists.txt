@@ -74,6 +74,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/argsort.metal
     kernels/pool.metal
     kernels/misc.metal
+    kernels/odce8.metal
 )
 
 if (GGML_METAL_EMBED_LIBRARY)

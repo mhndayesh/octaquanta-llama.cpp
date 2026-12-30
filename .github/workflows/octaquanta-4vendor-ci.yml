@@ -1,0 +1,85 @@
+name: OctaQuanta 4-Vendor Compile CI (llama.cpp)
+
+on:
+  push:
+    branches: [octaquanta]
+    paths:
+      - ggml/src/ggml-cuda/**
+      - ggml/src/ggml-metal/**
+      - ggml/src/ggml-sycl/**
+      - ggml/src/ggml-cpu/**
+      - ggml/include/ggml.h
+      - .github/workflows/octaquanta-4vendor-ci.yml
+  pull_request:
+    paths:
+      - ggml/src/ggml-cuda/**
+      - ggml/src/ggml-metal/**
+      - ggml/src/ggml-sycl/**
+      - ggml/src/ggml-cpu/**
+      - ggml/include/ggml.h
+  workflow_dispatch:
+
+jobs:
+  cuda:
+    name: CUDA 12.9 (ODCE8 IMMA sm_75..sm_120)
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build build-essential
+      - name: Configure & build CUDA
+        run: |
+          cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90;120" \
+            -DGGML_CUDA_FA_ALL_QUANTS=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
+          cmake --build build-cuda --target llama-cli llama-bench -j "$(nproc)"
+
+  hip:
+    name: HIP ROCm 7.2.4 (ODCE8 RDNA2/3/3.5/4)
+    runs-on: ubuntu-24.04
+    container: rocm/dev-ubuntu-24.04:7.2.4-complete
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build
+      - name: Configure & build HIP
+        run: |
+          cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON \
+            -DAMDGPU_TARGETS="gfx1030;gfx1100;gfx1151;gfx1201" \
+            -DGGML_CUDA_FA_ALL_QUANTS=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
+          cmake --build build-hip --target llama-cli llama-bench -j "$(nproc)"
+
+  sycl:
+    name: SYCL oneAPI 2026.1 (ODCE8 Intel Arc)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Intel oneAPI DPC++ & tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build build-essential wget gpg
+          wget -O- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor | tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" > /etc/apt/sources.list.d/oneAPI.list
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends intel-oneapi-compiler-dpcpp-cpp
+      - name: Configure & build SYCL
+        run: |
+          bash -c 'source /opt/intel/oneapi/setvars.sh && cmake -S . -B build-sycl -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_SYCL=ON -DGGML_SYCL_F16=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF && cmake --build build-sycl --target llama-cli llama-bench -j "$(nproc)"'
+
+  metal:
+    name: Metal macOS-15 (ODCE8 Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & build Metal
+        run: |
+          cmake -S . -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=OFF \
+            -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
+          cmake --build build-metal --target llama-cli llama-bench -j "$(sysctl -n hw.ncpu)"

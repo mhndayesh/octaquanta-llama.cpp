@@ -78,6 +78,7 @@
 #include "ggml-sycl/set_rows.hpp"
 #include "ggml-sycl/set.hpp"
 #include "ggml-sycl/dsv4-hc.hpp"
+#include "ggml-sycl/odce8.hpp"
 #include "ggml-sycl/lightning-indexer.hpp"
 #include "ggml-sycl/conv2d.hpp"
 #include "ggml-sycl/conv2d-dw.hpp"
@@ -5438,6 +5439,11 @@ static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1
 static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 
+    if (ggml_sycl_is_odce8_type(src0->type)) {
+        ggml_sycl_op_odce8_mul_mat(ctx, src0, src1, dst);
+        return;
+    }
+
     // Handle HADAMARAD hint given from further up the pipeline and pass it to the correct
     // kernel.
     //
@@ -6519,6 +6525,24 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
         case GGML_OP_SET_ROWS:
             ggml_sycl_op_set_rows(ctx, dst);
             break;
+        case GGML_OP_ODCE8_RHT:
+            ggml_sycl_op_odce8_rht(ctx, dst);
+            break;
+        case GGML_OP_ODCE8_RHT_SWIGLU_RHT:
+            ggml_sycl_op_odce8_rht_swiglu_rht(ctx, dst);
+            break;
+        case GGML_OP_ODCE8_MOE_GATE_UP:
+            ggml_sycl_op_odce8_moe_gate_up(ctx, dst);
+            break;
+        case GGML_OP_ODCE8_MOE_DOWN_ACCUM:
+            ggml_sycl_op_odce8_moe_down_accum(ctx, dst);
+            break;
+        case GGML_OP_ODCE8_MOE_ROUTER:
+            ggml_sycl_op_odce8_moe_router(ctx, dst);
+            break;
+        case GGML_OP_ODCE8_RHT_INV_ADD_HSVD:
+            ggml_sycl_op_odce8_rht_inv_add_hsvd(ctx, dst);
+            break;
         case GGML_OP_DSV4_HC_PRE:
             ggml_sycl_op_dsv4_hc_pre(ctx, dst);
             break;
@@ -6700,6 +6724,10 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
         case GGML_OP_MUL_MAT_ID:
             if (dst->src[0]->ne[3] != dst->src[1]->ne[3]) {
                 return false;
+            }
+            if (ggml_sycl_is_odce8_type(dst->src[0]->type)) {
+                ggml_sycl_op_odce8_mul_mat_id(ctx, dst);
+                break;
             }
             ggml_sycl_mul_mat_id(ctx, dst);
             if (ggml_get_src_scale(dst, 0) != nullptr) {
@@ -7992,6 +8020,13 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                            (op->src[1]->type == GGML_TYPE_I64 || op->src[1]->type == GGML_TYPE_I32);
                 return res;
             }
+        case GGML_OP_ODCE8_RHT:
+        case GGML_OP_ODCE8_RHT_SWIGLU_RHT:
+        case GGML_OP_ODCE8_MOE_GATE_UP:
+        case GGML_OP_ODCE8_MOE_DOWN_ACCUM:
+        case GGML_OP_ODCE8_MOE_ROUTER:
+        case GGML_OP_ODCE8_RHT_INV_ADD_HSVD:
+            return ggml_sycl_odce8_supports_op(op);
         case GGML_OP_DSV4_HC_PRE:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->type == GGML_TYPE_F32;

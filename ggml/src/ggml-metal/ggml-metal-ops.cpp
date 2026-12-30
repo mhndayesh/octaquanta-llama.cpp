@@ -354,6 +354,15 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_top_k_mask(ctx, idx);
             } break;
+        case GGML_OP_ODCE8_RHT:
+        case GGML_OP_ODCE8_RHT_SWIGLU_RHT:
+        case GGML_OP_ODCE8_MOE_GATE_UP:
+        case GGML_OP_ODCE8_MOE_DOWN_ACCUM:
+        case GGML_OP_ODCE8_MOE_ROUTER:
+        case GGML_OP_ODCE8_RHT_INV_ADD_HSVD:
+            {
+                n_fuse = ggml_metal_op_odce8_custom(ctx, idx);
+            } break;
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
@@ -2842,8 +2851,215 @@ static void ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, const ggml_tensor *
     ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2]*op->ne[3], 1, nth, 1, 1);
 }
 
+static bool ggml_metal_op_is_odce8_type(enum ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_ODCE8_3B:
+        case GGML_TYPE_ODCE8_2B:
+        case GGML_TYPE_ODCE8_3B_128:
+        case GGML_TYPE_ODCE8_E8P12:
+        case GGML_TYPE_ODCE8_QTIP25:
+        case GGML_TYPE_ODCE8_QTIP30:
+        case GGML_TYPE_ODCE8_S4K:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static const char * ggml_metal_odce8_suffix(enum ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_ODCE8_3B:     return "3b";
+        case GGML_TYPE_ODCE8_2B:     return "2b";
+        case GGML_TYPE_ODCE8_3B_128: return "3b128";
+        case GGML_TYPE_ODCE8_E8P12:  return "e8p12";
+        case GGML_TYPE_ODCE8_QTIP25: return "qtip25";
+        case GGML_TYPE_ODCE8_QTIP30: return "qtip30";
+        case GGML_TYPE_ODCE8_S4K:    return "s4k";
+        default: return nullptr;
+    }
+}
+
+int ggml_metal_op_odce8_mul_mat(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * ids  = (op->op == GGML_OP_MUL_MAT_ID) ? op->src[2] : nullptr;
+    const char * sfx = ggml_metal_odce8_suffix(src0->type);
+    GGML_ASSERT(sfx != nullptr);
+
+    const bool has_ids = (ids != nullptr);
+    const int32_t K = (int32_t) src0->ne[0];
+    const int32_t M = (int32_t) src0->ne[1];
+    const int32_t T = has_ids ? (int32_t) ids->ne[1] : (int32_t) src1->ne[1];
+    const int32_t n_used = has_ids ? (int32_t) ids->ne[0] : 1;
+    const int32_t n_exp  = has_ids ? (int32_t) src0->ne[2] : 1;
+
+    ggml_metal_kargs_odce8_mm args = {
+        /*.K       =*/ K,
+        /*.M       =*/ M,
+        /*.T       =*/ T,
+        /*.n_used  =*/ n_used,
+        /*.n_exp   =*/ n_exp,
+        /*.has_ids =*/ has_ids ? 1 : 0,
+        /*.ne11    =*/ (int32_t) src1->ne[1],
+        /*._pad    =*/ 0,
+        /*.nb01    =*/ src0->nb[1],
+        /*.nb02    =*/ src0->nb[2],
+        /*.nb11    =*/ src1->nb[1],
+        /*.nb12    =*/ src1->nb[2],
+        /*.nb21    =*/ has_ids ? ids->nb[1] : 0,
+        /*.nbd1    =*/ op->nb[1],
+        /*.nbd2    =*/ op->nb[2],
+    };
+
+    const ggml_metal_device_props * props = ggml_metal_device_get_props(ctx->dev);
+    const bool use_mm = !has_ids && T >= 8 && props->has_simdgroup_mm &&
+                        (K % 256 == 0) &&
+                        (src0->type == GGML_TYPE_ODCE8_E8P12 ||
+                         src0->type == GGML_TYPE_ODCE8_QTIP25 ||
+                         src0->type == GGML_TYPE_ODCE8_QTIP30 ||
+                         src0->type == GGML_TYPE_ODCE8_S4K);
+
+    char pname[96];
+    snprintf(pname, sizeof(pname), "%s_%s_f32",
+             use_mm ? "kernel_mul_mm_odce8" : "kernel_mul_mv_odce8", sfx);
+    auto pipeline = ggml_metal_library_get_pipeline_odce8(lib, pname);
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(src0), 1);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(src1), 2);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(has_ids ? ids : src1), 3);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 4);
+
+    if (use_mm) {
+        ggml_metal_encoder_dispatch_threadgroups(enc, (M + 31) / 32, (T + 31) / 32, 1, 128, 1, 1);
+    } else {
+        ggml_metal_encoder_dispatch_threadgroups(enc, (M + 3) / 4, T, n_used, 128, 1, 1);
+    }
+    return 1;
+}
+
+int ggml_metal_op_odce8_custom(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    switch (op->op) {
+        case GGML_OP_ODCE8_RHT: {
+            const int32_t dim = (int32_t) op->src[0]->ne[0];
+            const int32_t n_rows = (int32_t) (ggml_nelements(op->src[0]) / dim);
+            const int32_t inv = ggml_get_op_params_i32(op, 0);
+            const int32_t blk = ggml_get_op_params_i32(op, 1);
+            ggml_metal_kargs_odce8_rht args = { dim, n_rows, inv, blk };
+            const bool is_b256 = (blk == 256);
+            auto pipeline = ggml_metal_library_get_pipeline_odce8(
+                    lib, is_b256 ? "kernel_odce8_rht_b256_f32" : "kernel_odce8_rht_full_f32");
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 3);
+            if (is_b256) {
+                ggml_metal_encoder_dispatch_threadgroups(enc, dim / 256, n_rows, 1, 256, 1, 1);
+            } else {
+                const int nth = std::min(256, std::max(32, (dim / 2)));
+                ggml_metal_encoder_dispatch_threadgroups(enc, n_rows, 1, 1, nth, 1, 1);
+            }
+            return 1;
+        }
+        case GGML_OP_ODCE8_RHT_SWIGLU_RHT: {
+            const int32_t I = (int32_t) op->src[0]->ne[0];
+            const int32_t n_rows = (int32_t) (ggml_nelements(op) / I);
+            const int32_t act_type = ggml_get_op_params_i32(op, 0);
+            const int32_t blk = ggml_get_op_params_i32(op, 1);
+            const bool has_up_rot = (op->src[2] != nullptr);
+            ggml_metal_kargs_odce8_act args = { I, n_rows, act_type, blk, has_up_rot ? 1 : 0 };
+            auto pipeline = ggml_metal_library_get_pipeline_odce8(lib, "kernel_odce8_rht_swiglu_rht_f32");
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(has_up_rot ? op->src[2] : op->src[0]), 3);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 4);
+            const uint32_t gx = (blk == 256) ? (uint32_t) (I / 256) : 1u;
+            ggml_metal_encoder_dispatch_threadgroups(enc, gx, n_rows, 1, 256, 1, 1);
+            return 1;
+        }
+        case GGML_OP_ODCE8_MOE_GATE_UP:
+        case GGML_OP_ODCE8_MOE_DOWN_ACCUM: {
+            const bool is_dn = (op->op == GGML_OP_ODCE8_MOE_DOWN_ACCUM);
+            const ggml_tensor * wh   = op->src[0];
+            const ggml_tensor * wc   = op->src[1];
+            const ggml_tensor * x    = op->src[2];
+            const ggml_tensor * ids  = op->src[3];
+            const ggml_tensor * wts  = is_dn ? op->src[4] : nullptr;
+            const bool has_cold = (wc != nullptr && wc != wh);
+            const int32_t K = (int32_t) wh->ne[0];
+            const int32_t M = (int32_t) wh->ne[1];
+            const int32_t T = (int32_t) ids->ne[1];
+            const int32_t top_k = (int32_t) ids->ne[0];
+            const int32_t n_hot = (int32_t) wh->ne[2];
+            ggml_metal_kargs_odce8_moe args = {
+                K, M, T, top_k, n_hot, (int32_t) wh->type, has_cold ? (int32_t) wc->type : 0, has_cold ? 1 : 0
+            };
+            auto pipeline = ggml_metal_library_get_pipeline_odce8(
+                    lib, is_dn ? "kernel_odce8_moe_down_accum_f32" : "kernel_odce8_moe_gate_up_f32");
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(wh), 1);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(has_cold ? wc : wh), 2);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x), 3);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(ids), 4);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(wts ? wts : x), 5);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 6);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (M + 3) / 4, T, is_dn ? 1 : top_k, 128, 1, 1);
+            return 1;
+        }
+        case GGML_OP_ODCE8_MOE_ROUTER: {
+            const int32_t E = (int32_t) op->src[0]->ne[0];
+            const int32_t T = (int32_t) op->src[0]->ne[1];
+            const int32_t top_k = ggml_get_op_params_i32(op, 0);
+            ggml_metal_kargs_odce8_moe args = { E, top_k, T, top_k, 0, 0, 0, 0 };
+            auto pipeline = ggml_metal_library_get_pipeline_odce8(lib, "kernel_odce8_moe_router_f32");
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 2);
+            ggml_metal_encoder_dispatch_threadgroups(enc, T, 1, 1, 32, 1, 1);
+            return 1;
+        }
+        case GGML_OP_ODCE8_RHT_INV_ADD_HSVD: {
+            const int32_t M = (int32_t) op->src[0]->ne[0];
+            const int32_t T = (int32_t) (ggml_nelements(op->src[0]) / M);
+            const int32_t K = (int32_t) op->src[2]->ne[0];
+            const int32_t R = (int32_t) op->src[3]->ne[1];
+            const int32_t blk = ggml_get_op_params_i32(op, 0);
+            ggml_metal_kargs_odce8_hsvd args = { M, K, R, T, blk };
+            auto pipeline = ggml_metal_library_get_pipeline_odce8(lib, "kernel_odce8_rht_inv_add_hsvd_f32");
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[2]), 3);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[3]), 4);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[4]), 5);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 6);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (blk == 256) ? (M / 256) : 1, T, 1, 256, 1, 1);
+            return 1;
+        }
+        default:
+            GGML_ABORT("unsupported ODCE8 Metal op");
+    }
+}
+
 static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    if (ggml_metal_op_is_odce8_type(op->src[0]->type)) {
+        return ggml_metal_op_odce8_mul_mat(ctx, idx);
+    }
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
@@ -3068,6 +3284,10 @@ size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
 
 static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    if (ggml_metal_op_is_odce8_type(op->src[0]->type)) {
+        return ggml_metal_op_odce8_mul_mat(ctx, idx);
+    }
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;

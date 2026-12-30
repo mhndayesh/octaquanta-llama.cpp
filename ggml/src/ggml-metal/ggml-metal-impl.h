@@ -1498,4 +1498,56 @@ typedef struct {
     int64_t ne;
 } ggml_metal_kargs_silu_back;
 
+typedef struct {
+    int32_t  K;
+    int32_t  M;
+    int32_t  T;
+    int32_t  n_used;
+    int32_t  n_exp;
+    int32_t  has_ids;
+    int32_t  ne11;
+    int32_t  _pad;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb21;
+    uint64_t nbd1;
+    uint64_t nbd2;
+} ggml_metal_kargs_odce8_mm;
+
+typedef struct {
+    int32_t dim;
+    int32_t n_rows;
+    int32_t inv;
+    int32_t blk;
+} ggml_metal_kargs_odce8_rht;
+
+typedef struct {
+    int32_t I;
+    int32_t n_rows;
+    int32_t act_type;
+    int32_t blk;
+    int32_t has_up_rot;
+} ggml_metal_kargs_odce8_act;
+
+typedef struct {
+    int32_t K;
+    int32_t M;
+    int32_t T;
+    int32_t top_k;
+    int32_t n_hot;
+    int32_t type_hot;
+    int32_t type_cold;
+    int32_t has_cold;
+} ggml_metal_kargs_odce8_moe;
+
+typedef struct {
+    int32_t M;
+    int32_t K;
+    int32_t R;
+    int32_t T;
+    int32_t blk;
+} ggml_metal_kargs_odce8_hsvd;
+
 #endif // GGML_METAL_IMPL
