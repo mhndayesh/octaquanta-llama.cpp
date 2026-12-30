@@ -31,6 +31,23 @@ All published model repositories live in the **[`mhndayesh/octaquanta`](https://
 
 > **T-026 Flash Attention KV & 8K/16K Verification:** Vectorized `__align__(16)` `uint4` LUT loads (`odce8.cu`, `scratch_ops=0` on `gfx1030`/`gfx1100`/`gfx1201`) and compiled/verified all **10 valid Flash Attention KV pairs** (`f16`, `bf16`, `q8_0`, `q8_0-q4_0`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `f16-q8_0`, `q8_0-f16`). All 7 `v5` models passed **`5/5` buried needles at 3K, 8K (`7,135`-tok), and 16K (`14,855`-tok)** contexts (`0` echoes, `0` loops), with up to **`3,434 t/s` `pp16384`** (`q4_0` KV on `Ultra`). Full methodology, JSON & sanitized logs: [`OctaQuanta/audits/t026_logs/README.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t026_logs/README.md).
 
+### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`T-031` / `v0.5.0`)
+
+Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT 16 GB, `gfx1201`, `-ngl 99 -fa 1 -ub 512`; **always use `-ub 512` on Windows 16 GB WDDM** because `-ub 1024` triggers WDDM eviction). All 5 `e4l4` variants fit **100% in 16 GB VRAM** with zero `-ot` CPU offload, using Block-256 GPU RHT, `64×128` Dense WMMA, fused Dense FFN (`ggml_odce8_rht_act_rht_split`), zero-LDS direct decode, and persistent AutoTune v3 cache (`ODCE8_AUTOTUNE` / `OCTAQUANTA_CACHE_DIR`). Full report: [`OctaQuanta/benchmarks/T031_MUSE15_REPORT.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/benchmarks/T031_MUSE15_REPORT.md).
+
+| Variant (`e4l4`) | Size (GiB) | WikiText-2 `60×512` PPL | 1-GPU `pp512 / tg128` | 2-GPU `pp2048 / tg128` (`-sm layer -ts 1/1`) |
+| --- | :---: | :---: | :---: | :---: |
+| **Meta Official `INT4-Q4_K`** | `14.60` | `6.8444` | `1,494.0 / 37.7` | `2,173.2 / 31.2` |
+| **`muse15_s4k`** | **`13.77`** (`-0.83`) | **`6.7764`** *(beats Meta!)* | `1,126.3 / 37.0` | `1,680.1 / 30.0` |
+| **`muse15_qtip30`** | `10.86` (`-3.74`) | `6.9520` | `1,008.8 / 23.2` | `1,507.0 / 20.7` |
+| **`muse15_qtip_mix`** | `10.18` (`-4.42`) | `7.0435` | `1,014.3 / 25.4` | `1,512.0 / 22.2` |
+| **`muse15_qtip25`** | `9.41` (`-5.19`) | `7.2505` | `1,016.9 / 28.4` | `1,511.9 / 23.6` |
+| **`muse15_e8p12`** | **`7.95`** (`-6.65`) | `8.0740` | **`1,250.5 / 44.2`** (`+17.2%` vs Meta) | `1,753.4 / 39.3` (`+25.8%` vs Meta) |
+
+![Muse-Glimmer-1.5-30B Size & Quality vs. Meta BF16 and INT4-Q4_K](docs/assets/muse15_quality_vs_size.png)
+
+![octaquanta-llama.cpp Muse-Glimmer-1.5-30B Speed vs. Meta INT4-Q4_K](docs/assets/muse15_llamacpp_speed.png)
+
 ### What It Does & How It Works
 Instead of rounding each weight independently like standard scalar quantization, OctaQuanta quantizes weights in **8-dimensional lattice groups**:
 1. **Block-256 & Kronecker Randomized Hadamard Transform (`RHT`)** — a fast, matrix-free `O(d log d)` orthogonal rotation spreads outlier weights evenly across coordinates. **Block-256 RHT** (`odce8.rht_block_size = 256`) supports *any* dim divisible by 256 (with legacy full-dim `m × 2^k`, `m ∈ {1, 3}` retained for backward compatibility).
@@ -38,9 +55,10 @@ Instead of rounding each weight independently like standard scalar quantization,
 3. **Optional Low-Rank FP16 `H-SVD` Residual** — adds back the top singular directions (`y = RHT_inv(W_e8 @ RHT(x)) + A @ B @ x`) in a fused epilogue for sensitive dense projections.
 4. **Native Fused Execution (No Full-Weight Materialization)** — decodes directly in registers/WMMA with AMD ROCm/HIP (`gfx1030..gfx1201` fat build, `T-023` `QTIP-2.5` 16 KiB pair-LUT + 256 B LDS `QTIP` prefill/decode, `T-024` SWAR `S4_K` + templated WMMA prefill giving up to **`2,388 t/s` `pp512` / `103.3 t/s` `tg128`** on `E8P12`, **`2,291 t/s` `pp512`** on `QTIP-2.5`, and **`2,184 t/s` `pp512` / `85.1 t/s` plain / `79.9 t/s` MTP2** on `Ultra` PPL `7.178`, `gfx1201` INT8 WMMA + 1× GPU HIP Graphs, `S-004` tiered `lm_head`, `S-005` `Q4_G64` MTP draft head, async D2D `h_nextn` persistence, and per-`buft` multi-GPU `-sm layer` RHT signs; multi-GPU Windows ROCm graphs intentionally off per `T-019`), NVIDIA CUDA (portable `width=32` warp kernels), optional bit-exact `int8` hot-weight VRAM cache, and universal CPU fallback (`-ngl 0 --no-repack`).
 
-### General Architecture Support (`T-028`)
-Works generically for **Dense (`llama`, `mistral`, `qwen2`, `smollm3`, `qwen3`, `gemma2`, `gemma3`), MoE (`qwen3_moe`, `mixtral`, `qwen4exp`), and DeepSeek MLA (`deepseek_v2`, `deepseek_v3`)** models — quantize any supported HF checkpoint with `octaquanta-quantize` in [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta):
+### General Architecture Support (`T-028` / `T-031`)
+Works generically for **Dense (`llama`, `mistral`, `qwen2`, `smollm3`, `qwen3`, `gemma2`, `gemma3`, `muse_glimmer`), MoE (`qwen3_moe`, `mixtral`, `qwen4exp`), and DeepSeek MLA (`deepseek_v2`, `deepseek_v3`)** models — quantize any supported HF checkpoint with `octaquanta-quantize` in [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta):
 - Supports both **Block-256 RHT** (`odce8.rht_block_size = 256`, any dim divisible by 256) and legacy full-dim `m ∈ {1, 3} × 2^k` RHT, plus **GeGLU (`LLM_FFN_GELU`)** alongside SwiGLU in CPU/CUDA/HIP kernels
+- Dense RDNA3/4 INT8 WMMA prefill (`64×128`/`128×128`), fused Dense FFN (`ggml_odce8_rht_act_rht_split`), zero-LDS direct decode GEMV, and persistent AutoTune v3 cache (`ODCE8_AUTOTUNE`, `OCTAQUANTA_CACHE_DIR`)
 - Automatically loads any `odce8.rht_signs.<dim>` metadata key (per unique device `buft` + CPU) and refcounted `odce8.engram_rht_signs`
 - Automatically attaches `.odc_a` / `.odc_b` H-SVD residuals to any `ODCE8_3B` / `ODCE8_2B` projection
 - Automatically loads mixed hot-3-bit / cold-2-bit MoE experts (`.weight_2b`) and dispatches fused `ODCE8` MoE kernels in the shared `build_moe_ffn()` path (with full LoRA adapter and `cur_rot` guards)

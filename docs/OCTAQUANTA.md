@@ -63,11 +63,11 @@ Standard scalar quantization rounds each weight individually. OctaQuanta jointly
 
 ---
 
-## Architecture-General Integration (`T-028`)
+## Architecture-General Integration (`T-028` / `T-031`)
 
-No model-specific edits are required to run a new architecture with OctaQuanta weights. Quantize any supported **Dense (`llama`, `mistral`, `qwen2`, `smollm3`, `qwen3`, `gemma2`, `gemma3`), MoE (`qwen3_moe`, `mixtral`, `qwen4exp`), or DeepSeek MLA (`deepseek_v2`, `deepseek_v3`)** checkpoint with `octaquanta-quantize` in [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta):
+No model-specific edits are required to run a new architecture with OctaQuanta weights. Quantize any supported **Dense (`llama`, `mistral`, `qwen2`, `smollm3`, `qwen3`, `gemma2`, `gemma3`, `muse_glimmer`), MoE (`qwen3_moe`, `mixtral`, `qwen4exp`), or DeepSeek MLA (`deepseek_v2`, `deepseek_v3`)** checkpoint with `octaquanta-quantize` in [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta):
 
-- **Block-256 RHT & GeGLU (`src/llama-model.cpp`, `src/llama-graph.cpp`, `ggml/src/ggml-cuda/odce8.cu`, `ggml/src/ggml-cpu/ops.cpp`):** Reads `odce8.rht_block_size` (`0` = legacy full-dim, `256` = Block-256 Hadamard) and dispatches SwiGLU or GeGLU (`LLM_FFN_GELU`) via `ggml_odce8_rht_ext` / `ggml_odce8_rht_act_rht`.
+- **Block-256 RHT & GeGLU (`src/llama-model.cpp`, `src/llama-graph.cpp`, `ggml/src/ggml-cuda/odce8.cu`, `ggml/src/ggml-cpu/ops.cpp`):** Reads `odce8.rht_block_size` (`0` = legacy full-dim, `256` = Block-256 Hadamard) and dispatches SwiGLU or GeGLU (`LLM_FFN_GELU`) via `ggml_odce8_rht_ext` / `ggml_odce8_rht_act_rht` (with GPU Block-256 RHT, `64×128`/`128×128` Dense WMMA, fused Dense FFN `ggml_odce8_rht_act_rht_split` reusing `GGML_OP_ODCE8_RHT_SWIGLU_RHT`, zero-LDS direct decode GEMV, and persistent AutoTune v3 cache via `ODCE8_AUTOTUNE` / `OCTAQUANTA_CACHE_DIR`).
 - **Dynamic RHT signs (`src/llama-model.cpp`):** `load_tensors_odce8()` scans GGUF metadata and loads *every* `odce8.rht_signs.<dim>` KV array present (normalized per unique device `buft` + `dev_output` + CPU).
 - **Thread-safe Engram signs (`ggml/src/ggml-quants.c`):** `odce8.engram_rht_signs` is reference-counted across loaded models, rejecting conflicting sign vectors instead of corrupting an already-loaded model.
 - **Automatic `H-SVD` residuals (`src/llama-model.cpp`):** `create_tensor()` automatically attaches `<weight>.odc_a` / `<weight>.odc_b` whenever present on any `ODCE8_3B` or `ODCE8_2B` 2D projection.
@@ -100,6 +100,23 @@ The published **`Qwen4-35B-A3B`** Tier 2 (`v5`) suite lives at [`mhndayesh/Qwen4
 - **Multi-GPU safety (`T-017` / `T-019`):** `odce8_rht_signs_by_buft` allocates one sign copy per device buffer type, and Windows ROCm multi-GPU HIP Graph replay is auto-disabled (`ODCE8_FORCE_MULTIGPU_GRAPHS=1` to override).
 
 > Stock `llama.cpp` builds and unmodified GUIs (such as stock LM Studio) do not recognize `GGML_TYPE_ODCE8_*` tensor types yet. Use `llama-server`, `llama-cli`, or `llama-bench` built from this fork.
+
+### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`T-031` / `v0.5.0`)
+
+Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT 16 GB, `gfx1201`, `-ngl 99 -fa 1 -ub 512`; **always use `-ub 512` on Windows 16 GB WDDM** because `-ub 1024` triggers WDDM eviction). All 5 `e4l4` variants fit **100% in 16 GB VRAM** with zero `-ot` CPU offload.
+
+| Variant (`e4l4`) | Size (GiB) | WikiText-2 `60×512` PPL | 1-GPU `pp512 / tg128` | 2-GPU `pp2048 / tg128` (`-sm layer -ts 1/1`) |
+| --- | :---: | :---: | :---: | :---: |
+| **Meta Official `INT4-Q4_K`** | `14.60` | `6.8444` | `1,494.0 / 37.7` | `2,173.2 / 31.2` |
+| **`muse15_s4k`** | **`13.77`** (`-0.83`) | **`6.7764`** *(beats Meta!)* | `1,126.3 / 37.0` | `1,680.1 / 30.0` |
+| **`muse15_qtip30`** | `10.86` (`-3.74`) | `6.9520` | `1,008.8 / 23.2` | `1,507.0 / 20.7` |
+| **`muse15_qtip_mix`** | `10.18` (`-4.42`) | `7.0435` | `1,014.3 / 25.4` | `1,512.0 / 22.2` |
+| **`muse15_qtip25`** | `9.41` (`-5.19`) | `7.2505` | `1,016.9 / 28.4` | `1,511.9 / 23.6` |
+| **`muse15_e8p12`** | **`7.95`** (`-6.65`) | `8.0740` | **`1,250.5 / 44.2`** (`+17.2%` vs Meta) | `1,753.4 / 39.3` (`+25.8%` vs Meta) |
+
+![Muse-Glimmer-1.5-30B Size & Quality vs. Meta BF16 and INT4-Q4_K](assets/muse15_quality_vs_size.png)
+
+![octaquanta-llama.cpp Muse-Glimmer-1.5-30B Speed vs. Meta INT4-Q4_K](assets/muse15_llamacpp_speed.png)
 
 ---
 
@@ -229,6 +246,9 @@ For **`qwen4_v5_qtip30`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0` (or `-sm lay
 | `ODCE8_TIERED_HEAD` | **`32768`** | Auto-enabled `S-004` 3-slice tiered `lm_head` (`INT8` hot + `Q4_G64` cold + `INT8` special tail; `1.65×` faster, `0.00` PPL loss). Set `0` to disable. |
 | `ODCE8_MTP_HEAD_Q4` | **`1`** | Auto-enabled `S-005` `Q4_G64` MTP draft head (`1.86×` faster draft head). Set `0` to disable. |
 | `ODCE8_WMMA_I8` | `1` | Enables portable INT8 activation quantization + RDNA4 INT8 WMMA prefill (`0` uses FP16 WMMA). |
+| `ODCE8_AUTOTUNE` | `auto` | Dense hardware auto-tuner (`auto` \| `0` \| `force`); persists `llama_odce8_v3_*.cfg` profiles (`T-031`). |
+| `OCTAQUANTA_CACHE_DIR` | platform default | Override persistent AutoTune cache directory (`%LOCALAPPDATA%\OctaQuanta\cache` on Windows, `$XDG_CACHE_HOME/octaquanta` on Linux/macOS). |
+| `ODCE8_FUSED_DENSE_FFN` | `1` | Enables fused Dense FFN RHT+act+RHT (`ggml_odce8_rht_act_rht_split`). Set `0` to disable. |
 | `ODCE8_MOE_MIN_WEIGHT` | `0.00` | Lossless by default (`0.00`). Opt-in MoE router weight pruning threshold. |
 | `ODCE8_MOE_MIN_K` | `1` | Minimum active experts kept when `ODCE8_MOE_MIN_WEIGHT > 0`. |
 | `ODCE8_PROFILE` | unset | Set to `1` to print per-op GPU timing telemetry for ODCE8 kernels. |
@@ -249,11 +269,12 @@ For **`qwen4_v5_qtip30`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0` (or `-sm lay
 | `GGML_TYPE_ODCE8_E8P12` | `47` | `256` | `70` | `2.1875` | `fp16 D; u8 sub[4]; u8 qs[64];` — QuIP# `E8P12` (`65,536` unique points, 2 KiB LDS LUT) |
 | `GGML_TYPE_ODCE8_QTIP25` | `48` | `256` | `86` | `2.6875` | `fp16 D; u8 sub[4]; u8 qs[80];` — QTIP TCQ `K=5` (`S=256` trellis, 256 B Gaussian LUT) |
 | `GGML_TYPE_ODCE8_QTIP30` | `49` | `256` | `102` | `3.1875` | `fp16 D; u8 sub[4]; u8 qs[96];` — QTIP TCQ `K=6` (`S=256` trellis, 256 B Gaussian LUT) |
+| `GGML_TYPE_ODCE8_S4K` | `50` | `256` | `134` | `4.1875` | `fp16 D; u8 sub[4]; u8 qs[128];` — 4-bit RHT+GPTQ `S4_K` |
 
 ### Custom GGML Ops (`ggml/include/ggml.h`)
 
 - `GGML_OP_ODCE8_RHT` — matrix-free Kronecker Randomized Hadamard Transform (`inv=0` forward, `inv=1` inverse)
-- `GGML_OP_ODCE8_RHT_SWIGLU_RHT` — fused inverse RHT → SwiGLU → forward RHT for MoE intermediate activations
+- `GGML_OP_ODCE8_RHT_SWIGLU_RHT` — fused inverse RHT → SwiGLU → forward RHT for MoE intermediate activations (`ggml_odce8_rht_act_rht_split` also reuses this op for fused Dense FFN SwiGLU / GeGLU)
 - `GGML_OP_ODCE8_MOE_GATE_UP` — fused MoE gate+up matmul supporting homogeneous `ODCE8_3B` or mixed `3B`/`2B` experts
 - `GGML_OP_ODCE8_MOE_DOWN_ACCUM` — fused MoE down projection + weighted accumulation supporting homogeneous or mixed `3B`/`2B` experts
 - `GGML_OP_ODCE8_MOE_ROUTER` — fused 1-warp softmax top-K router (with opt-in `ODCE8_MOE_MIN_WEIGHT` / `ODCE8_MOE_MIN_K`)
@@ -261,7 +282,8 @@ For **`qwen4_v5_qtip30`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0` (or `-sm lay
 
 ### GGUF Metadata Keys & Auxiliary Tensors
 
-- **Metadata KV arrays (`int8[]`):**
+- **Metadata KV arrays (`int8[]`) & scalars:**
+  - `odce8.rht_block_size` (`uint32`) — `256` for Block-256 RHT (`0` / absent = legacy full-dim)
   - `odce8.rht_signs.<dim>` — RHT sign vectors for any supported dimension `d = m × 2^k`, `m ∈ {1, 3}` (loaded dynamically into `llama_model::odce8_rht_signs`)
   - `odce8.engram_rht_signs` — optional 128-element sign vector for `ODCE8_3B_128` CPU decode (refcounted across models)
 - **Auxiliary tensor suffixes:**
