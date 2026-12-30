@@ -7014,6 +7014,31 @@ struct ggml_tensor * ggml_odce8_rht_act_rht(
     return result;
 }
 
+struct ggml_tensor * ggml_odce8_rht_act_rht_split(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gate_rot,
+        struct ggml_tensor  * up_rot,
+        struct ggml_tensor  * signs_i8,
+        int                   block_size,
+        int                   act_type) {
+    GGML_ASSERT(gate_rot->type == GGML_TYPE_F32 && up_rot->type == GGML_TYPE_F32);
+    GGML_ASSERT(gate_rot->ne[0] == up_rot->ne[0] && gate_rot->ne[1] == up_rot->ne[1] &&
+                gate_rot->ne[2] == up_rot->ne[2] && gate_rot->ne[3] == 1 && up_rot->ne[3] == 1);
+    GGML_ASSERT(signs_i8->type == GGML_TYPE_I8);
+    GGML_ASSERT(signs_i8->ne[0] == gate_rot->ne[0]);
+    GGML_ASSERT(odce8_rht_dim_valid_ext(gate_rot->ne[0], block_size));
+    GGML_ASSERT(ggml_is_contiguous(gate_rot) && ggml_is_contiguous(up_rot));
+    GGML_ASSERT(ggml_is_contiguous(signs_i8));
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, gate_rot->ne[0], gate_rot->ne[1], gate_rot->ne[2]);
+    result->op     = GGML_OP_ODCE8_RHT_SWIGLU_RHT;
+    result->src[0] = gate_rot;
+    result->src[1] = signs_i8;
+    result->src[2] = up_rot;
+    ggml_set_op_params_i32(result, 0, act_type);
+    ggml_set_op_params_i32(result, 1, block_size);
+    return result;
+}
+
 struct ggml_tensor * ggml_odce8_rht_swiglu_rht(
         struct ggml_context * ctx,
         struct ggml_tensor  * gu_rot,

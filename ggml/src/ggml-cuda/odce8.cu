@@ -4,10 +4,14 @@
 #include <algorithm>
 #include <atomic>
 #include <vector>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 // =========================================================================
@@ -857,7 +861,10 @@ alignas(16) static __device__ __constant__ int8_t c_odce8_qtip_lut[256] = {
 };
 
 static __device__ uint16_t d_odce8_qtip25_pair[8192];
+static __device__ uint16_t d_odce8_qtip30_pair[16384];
+static __constant__ uint2 c_odce8_e8p12_tab_x2[256];
 static std::atomic<bool> g_odce8_qtip_pair_ready[GGML_CUDA_MAX_DEVICES];
+static std::atomic<bool> g_odce8_e8p12_const_ready[GGML_CUDA_MAX_DEVICES];
 static std::mutex g_odce8_qtip_pair_mtx;
 
 static inline uint32_t odce8_qtip_hash_host(uint32_t u) {
@@ -899,13 +906,22 @@ static inline void odce8_ensure_qtip_pair_luts(int dev) {
         const uint32_t b1 = (uint32_t) (uint8_t) k_odce8_qtip_lut_host[(h >> 8) & 0xFFu];
         h_p25[u] = (uint16_t) (b0 | (b1 << 8));
     }
+    uint16_t h_p30[16384];
+    for (uint32_t u = 0; u < 16384; ++u) {
+        const uint32_t h = odce8_qtip_hash_host(u);
+        const uint32_t b0 = (uint32_t) (uint8_t) k_odce8_qtip_lut_host[h & 0xFFu];
+        const uint32_t b1 = (uint32_t) (uint8_t) k_odce8_qtip_lut_host[(h >> 8) & 0xFFu];
+        h_p30[u] = (uint16_t) (b0 | (b1 << 8));
+    }
     int cur = 0;
     (void) cudaGetDevice(&cur);
     if (dev != cur) ggml_cuda_set_device(dev);
 #if defined(GGML_USE_HIP)
     CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(d_odce8_qtip25_pair), h_p25, sizeof(h_p25)));
+    CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(d_odce8_qtip30_pair), h_p30, sizeof(h_p30)));
 #else
     CUDA_CHECK(cudaMemcpyToSymbol(d_odce8_qtip25_pair, h_p25, sizeof(h_p25)));
+    CUDA_CHECK(cudaMemcpyToSymbol(d_odce8_qtip30_pair, h_p30, sizeof(h_p30)));
 #endif
     if (!odce8_stream_is_capturing(0)) {
         // Ensure symbol upload completes before non-blocking streams read it
@@ -917,6 +933,54 @@ static inline void odce8_ensure_qtip_pair_luts(int dev) {
 
 static std::atomic<uint32_t *> g_odce8_e8p12_tab[GGML_CUDA_MAX_DEVICES];
 static std::mutex g_odce8_e8p12_mtx;
+
+static inline void odce8_ensure_e8p12_const(int dev) {
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return;
+    if (g_odce8_e8p12_const_ready[dev].load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(g_odce8_e8p12_mtx);
+    if (g_odce8_e8p12_const_ready[dev].load(std::memory_order_relaxed)) return;
+    struct Cand { int n2; uint8_t v[8]; };
+    Cand cands[1024]; int cnt = 0;
+    const uint8_t vals[4] = {1, 3, 5, 7};
+    for (int i0 = 0; i0 < 4; ++i0) for (int i1 = 0; i1 < 4; ++i1) for (int i2 = 0; i2 < 4; ++i2) for (int i3 = 0; i3 < 4; ++i3)
+    for (int i4 = 0; i4 < 4; ++i4) for (int i5 = 0; i5 < 4; ++i5) for (int i6 = 0; i6 < 4; ++i6) for (int i7 = 0; i7 < 4; ++i7) {
+        const int n2 = vals[i0]*vals[i0] + vals[i1]*vals[i1] + vals[i2]*vals[i2] + vals[i3]*vals[i3]
+                     + vals[i4]*vals[i4] + vals[i5]*vals[i5] + vals[i6]*vals[i6] + vals[i7]*vals[i7];
+        if (n2 <= 48 && cnt < 1024) {
+            cands[cnt].n2 = n2;
+            cands[cnt].v[0] = vals[i0]; cands[cnt].v[1] = vals[i1]; cands[cnt].v[2] = vals[i2]; cands[cnt].v[3] = vals[i3];
+            cands[cnt].v[4] = vals[i4]; cands[cnt].v[5] = vals[i5]; cands[cnt].v[6] = vals[i6]; cands[cnt].v[7] = vals[i7];
+            ++cnt;
+        }
+    }
+    std::sort(cands, cands + cnt, [](const Cand & a, const Cand & b) {
+        if (a.n2 != b.n2) return a.n2 < b.n2;
+        for (int j = 0; j < 8; ++j) if (a.v[j] != b.v[j]) return a.v[j] < b.v[j];
+        return false;
+    });
+    uint2 h_x2[256];
+    for (int i = 0; i < 256; ++i) {
+        uint8_t par = 0;
+        for (int j = 0; j < 8; ++j) par ^= (uint8_t) ((cands[i].v[j] >> 1) & 1u);
+        uint32_t w0 = 0, w1 = 0;
+        std::memcpy(&w0, cands[i].v, 4);
+        std::memcpy(&w1, cands[i].v + 4, 4);
+        h_x2[i] = make_uint2((w0 << 1) | ((uint32_t) (par & 1u) << 31), w1 << 1);
+    }
+    int cur = 0;
+    (void) cudaGetDevice(&cur);
+    if (dev != cur) ggml_cuda_set_device(dev);
+#if defined(GGML_USE_HIP)
+    CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(c_odce8_e8p12_tab_x2), h_x2, sizeof(h_x2)));
+#else
+    CUDA_CHECK(cudaMemcpyToSymbol(c_odce8_e8p12_tab_x2, h_x2, sizeof(h_x2)));
+#endif
+    if (!odce8_stream_is_capturing(0)) {
+        CUDA_CHECK(cudaStreamSynchronize(0));
+    }
+    if (dev != cur) ggml_cuda_set_device(cur);
+    g_odce8_e8p12_const_ready[dev].store(true, std::memory_order_release);
+}
 
 static const uint32_t * odce8_get_e8p12_tab(ggml_backend_cuda_context & ctx) {
     const int dev = ctx.device;
@@ -1315,7 +1379,7 @@ static __device__ __forceinline__ void odce8_quant8_inreg(
     xq1 = qclamp(xb.x) | (qclamp(xb.y) << 8) | (qclamp(xb.z) << 16) | (qclamp(xb.w) << 24);
 }
 
-// Per-64 INT8 activation quantizer aligned with Tier 2 sub[0..3] (types 47/48/49).
+// Per-64 INT8 activation quantizer aligned with Tier 2 sub[0..3] (vectorized float4 + uint32_t).
 // Grid: (K / 256, n_rows), Block: (128) = 4 warps = 4 groups of 64 elements.
 static __global__ void __launch_bounds__(128) k_odce8_quant_x_i8_g64(
         const float * __restrict__ x,
@@ -1326,17 +1390,21 @@ static __global__ void __launch_bounds__(128) k_odce8_quant_x_i8_g64(
     const int lane = threadIdx.x & 31;
     const int g    = blockIdx.x * 4 + warp;
     const int row  = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows || lane >= 16) return;
     const size_t base = ((size_t) row * n_grp + g) * 64;
-    const float2 v = *reinterpret_cast<const float2 *>(x + base + lane * 2);
-    float am = fmaxf(fabsf(v.x), fabsf(v.y));
-    am = odce8_warp_max(am);
+    const float4 v = *reinterpret_cast<const float4 *>(x + base + lane * 4);
+    float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    am = fmaxf(am, odce8_shfl_xor(am, 8));
+    am = fmaxf(am, odce8_shfl_xor(am, 4));
+    am = fmaxf(am, odce8_shfl_xor(am, 2));
+    am = fmaxf(am, odce8_shfl_xor(am, 1));
     const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
     if (lane == 0) x_sc[(size_t) row * n_grp + g] = am * (1.0f / 127.0f);
-    int q0 = max(-127, min(127, __float2int_rn(v.x * inv)));
-    int q1 = max(-127, min(127, __float2int_rn(v.y * inv)));
-    const uint16_t pk = (uint16_t)((uint32_t)(uint8_t)q0 | ((uint32_t)(uint8_t)q1 << 8));
-    *reinterpret_cast<uint16_t *>(x_q + base + lane * 2) = pk;
+    const uint32_t q0 = (uint32_t) (uint8_t) max(-127, min(127, __float2int_rn(v.x * inv)));
+    const uint32_t q1 = (uint32_t) (uint8_t) max(-127, min(127, __float2int_rn(v.y * inv)));
+    const uint32_t q2 = (uint32_t) (uint8_t) max(-127, min(127, __float2int_rn(v.z * inv)));
+    const uint32_t q3 = (uint32_t) (uint8_t) max(-127, min(127, __float2int_rn(v.w * inv)));
+    *reinterpret_cast<uint32_t *>(x_q + base + lane * 4) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
 }
 
 template <int TYPE>
@@ -1568,13 +1636,677 @@ static __global__ void __launch_bounds__(128) k_odce8_mul_mat_vec_i8_cached(
     }
 }
 
+static __device__ __forceinline__ float odce8_div255(uint32_t u) {
+    const float uf = __uint_as_float(u | 0x4B000000u) - 8388608.0f;
+    const float rcp = 1.0f / 255.0f;
+    const float q = uf * rcp;
+    const float r = fmaf(-q, 255.0f, uf);
+    return fmaf(r, rcp, q);
+}
+
+static __device__ __forceinline__ void odce8_fill_e8p12_tab_x2(uint2 * s_tab, const uint32_t * e8p12_tab, int tid, int nt) {
+    for (int i = tid; i < 256; i += nt) {
+        const uint32_t raw0 = e8p12_tab[i * 2];
+        const uint32_t raw1 = e8p12_tab[i * 2 + 1];
+        s_tab[i] = make_uint2(((raw0 & 0x7FFFFFFFu) << 1) | (raw0 & 0x80000000u), raw1 << 1);
+    }
+}
+
+static __device__ __forceinline__ void odce8_fill_pair_lut_u4(uint16_t * dst, const uint16_t * src, int n_u16, int tid, int nt) {
+    const int n_u4 = n_u16 >> 3;
+    const uint4 * s4 = reinterpret_cast<const uint4 *>(src);
+    uint4 * d4 = reinterpret_cast<uint4 *>(dst);
+    for (int i = tid; i < n_u4; i += nt) d4[i] = s4[i];
+}
+
+template <int TYPE, bool UseLdsPairLut>
+static __host__ __device__ __forceinline__ constexpr size_t odce8_t2_lut_bytes() {
+    return (TYPE == 47) ? 0
+         : (TYPE == 48) ? (UseLdsPairLut ? (8192 * sizeof(uint16_t)) : 0)
+         : (TYPE == 49) ? (UseLdsPairLut ? (16384 * sizeof(uint16_t)) : 0)
+         : 0;
+}
+
+template <int TYPE, bool UseLdsPairLut>
+static __device__ __forceinline__ void odce8_t2_fill_codec_lut(void * s_lut, const uint32_t * /*e8p12_tab*/, int tid, int nt) {
+    if constexpr (TYPE == 48 && UseLdsPairLut) {
+        odce8_fill_pair_lut_u4(static_cast<uint16_t *>(s_lut), d_odce8_qtip25_pair, 8192, tid, nt);
+        __syncthreads();
+    } else if constexpr (TYPE == 49 && UseLdsPairLut) {
+        odce8_fill_pair_lut_u4(static_cast<uint16_t *>(s_lut), d_odce8_qtip30_pair, 16384, tid, nt);
+        __syncthreads();
+    }
+}
+
+static __device__ __forceinline__ void odce8_e8p12_decode_fast(uint32_t v, const uint2 * s_tab, uint32_t & w0, uint32_t & w1) {
+    const uint32_t idx = v & 0xFFu, flags = v >> 8;
+    const uint32_t sg7 = flags & 0x7Fu;
+    const uint2 mv = s_tab[idx];
+    const uint32_t par = mv.x >> 31;
+    const uint32_t m0 = mv.x & 0x7FFFFFFFu;
+    const uint32_t m1 = mv.y;
+    const uint32_t bit7 = ((uint32_t) __popc(sg7) ^ par) & 1u;
+    const uint32_t sg = sg7 | (bit7 << 7);
+    const uint32_t b0 = ((sg & 15u) * 0x00204081u) & 0x01010101u;
+    const uint32_t n0 = b0 * 255u;
+    const uint32_t b1 = (((sg >> 4) & 15u) * 0x00204081u) & 0x01010101u;
+    const uint32_t n1 = b1 * 255u;
+    const uint32_t x0 = m0 ^ n0;
+    const uint32_t x1 = m1 ^ n1;
+    if (flags & 0x80u) {
+        w0 = x0 - (0x01010101u ^ b0);
+        w1 = x1 - (0x01010101u ^ b1);
+    } else {
+        w0 = x0 + (0x01010101u + b0);
+        w1 = x1 + (0x01010101u + b1);
+    }
+}
+
+template <int K>
+static __device__ __forceinline__ void odce8_qtip_unpack_win_lds(
+        uint32_t u0, uint32_t u1, int lane, const uint16_t * s_pair, const int8_t * s_qlut,
+        bool use_pair, uint32_t & w0, uint32_t & w1) {
+    constexpr int max_h = (K == 5) ? 42 : 50;
+    auto fetch_h = [&](int idx) -> uint32_t {
+        const int c = (idx < max_h) ? idx : max_h;
+        const uint32_t lo = (uint32_t) odce8_shfl_i32((int) u0, c & 31);
+        const uint32_t hi = (uint32_t) odce8_shfl_i32((int) u1, c & 31);
+        return (c < 32) ? lo : hi;
+    };
+    uint32_t e[6];
+    if constexpr (K == 5) {
+        const int bit0 = (lane == 0) ? 0 : (lane * 20 - 10);
+        const int h0 = bit0 >> 4;
+        const int sh = bit0 & 15;
+        const uint32_t h_a = fetch_h(3 + h0);
+        const uint32_t h_b = fetch_h(3 + h0 + 1);
+        const uint32_t h_c = fetch_h(3 + h0 + 2);
+        const uint32_t w_lo = h_a | (h_b << 16);
+        uint32_t win = (sh <= 2) ? ((w_lo >> sh) & 0x3FFFFFFFu)
+                                 : (((w_lo >> sh) | (h_c << (32 - sh))) & 0x3FFFFFFFu);
+        if (lane == 0) win = (w_lo & 0xFFFFFu) << 10;
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) e[i] = (win >> (5 * i)) & 0x1Fu;
+    } else {
+        const int bit0 = (lane == 0) ? 0 : (lane * 24 - 12);
+        const int h0 = bit0 >> 4;
+        const int sh = bit0 & 15;
+        const uint32_t h_a = fetch_h(3 + h0);
+        const uint32_t h_b = fetch_h(3 + h0 + 1);
+        const uint32_t h_c = fetch_h(3 + h0 + 2);
+        const uint64_t raw = (uint64_t) h_a | ((uint64_t) h_b << 16) | ((uint64_t) h_c << 32);
+        uint64_t win64 = raw >> sh;
+        if (lane == 0) win64 = (raw & 0xFFFFFFULL) << 12;
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) e[i] = (uint32_t) ((win64 >> (6 * i)) & 0x3FULL);
+    }
+    if (use_pair) {
+        const uint32_t u_0 = ((((e[0] << K) | e[1]) & 0xFFu) << K) | e[2];
+        const uint32_t u_1 = ((((e[1] << K) | e[2]) & 0xFFu) << K) | e[3];
+        const uint32_t u_2 = ((((e[2] << K) | e[3]) & 0xFFu) << K) | e[4];
+        const uint32_t u_3 = ((((e[3] << K) | e[4]) & 0xFFu) << K) | e[5];
+        w0 = (uint32_t) s_pair[u_0] | ((uint32_t) s_pair[u_1] << 16);
+        w1 = (uint32_t) s_pair[u_2] | ((uint32_t) s_pair[u_3] << 16);
+    } else {
+        uint32_t lo = 0u, hi = 0u;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const uint32_t u = ((((e[s] << K) | e[s + 1]) & 0xFFu) << K) | e[s + 2];
+            const uint32_t h = odce8_qtip_hash_dev(u);
+            const uint32_t b0 = (uint32_t) (uint8_t) s_qlut[h & 0xFFu];
+            const uint32_t b1 = (uint32_t) (uint8_t) s_qlut[(h >> 8) & 0xFFu];
+            if (s < 2) lo |= (b0 << (16 * s)) | (b1 << (16 * s + 8));
+            else       hi |= (b0 << (16 * (s - 2))) | (b1 << (16 * (s - 2) + 8));
+        }
+        w0 = lo;
+        w1 = hi;
+    }
+}
+
+template <int TYPE, bool UseLdsPairLut>
+static __device__ __forceinline__ void odce8_t2_load_sb_and_decode(
+        const uint8_t * blk, int lane, const void * s_lut, float & eff, uint32_t & w0, uint32_t & w1) {
+    const int g = lane >> 3;
+    const float d = __half2float(*reinterpret_cast<const half *>(blk));
+    eff = d * odce8_div255((uint32_t) blk[2 + g]) * odce8_t2_scale_mul<TYPE>();
+
+    if constexpr (TYPE == 47) {
+        const uint32_t v = odce8_ld16_dev(blk + 6 + 2 * lane);
+        odce8_e8p12_decode_fast(v, c_odce8_e8p12_tab_x2, w0, w1);
+    } else if constexpr (TYPE == 48) {
+        if constexpr (UseLdsPairLut) {
+            const uint16_t * blk16 = reinterpret_cast<const uint16_t *>(blk);
+            const uint32_t u0 = (uint32_t) blk16[lane];
+            const uint32_t u1 = (lane < 11) ? (uint32_t) blk16[32 + lane] : 0u;
+            odce8_qtip_unpack_win_lds<5>(u0, u1, lane, static_cast<const uint16_t *>(s_lut), nullptr, true, w0, w1);
+        } else {
+            // 256B constant scalar LUT: 0 B LDS, 0 L0 thrash (vs 16KB/32KB global pair-LUT)
+            odce8_qtip_decode_lane_i8<5>(blk + 6, lane, c_odce8_qtip_lut, w0, w1);
+        }
+    } else if constexpr (TYPE == 49) {
+        if constexpr (UseLdsPairLut) {
+            const uint16_t * blk16 = reinterpret_cast<const uint16_t *>(blk);
+            const uint32_t u0 = (uint32_t) blk16[lane];
+            const uint32_t u1 = (lane < 19) ? (uint32_t) blk16[32 + lane] : 0u;
+            odce8_qtip_unpack_win_lds<6>(u0, u1, lane, static_cast<const uint16_t *>(s_lut), nullptr, true, w0, w1);
+        } else {
+            odce8_qtip_decode_lane_i8<6>(blk + 6, lane, c_odce8_qtip_lut, w0, w1);
+        }
+    } else {
+        odce8_s4k_decode_lane_i8(blk + 6, lane, w0, w1);
+    }
+}
+
+// ZERO-LDS, ZERO-__syncthreads(), ZERO-shuffle direct decode GEMV (max occupancy on RDNA4!)
+template <int TYPE, int RB>
+static __global__ void __launch_bounds__(128) k_odce8_t2_mul_mat_vec_q8_nolut(
+        const uint8_t * __restrict__ W,
+        const int8_t  * __restrict__ x_q,
+        const float   * __restrict__ x_sc,
+        float * __restrict__ dst,
+        int M, int K) {
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int row0 = ((int) blockIdx.x * 4 + warp) * RB;
+    if (row0 >= M) return;
+    const int g = lane >> 3;
+    const int nsb = K / QK_ODCE8_SB;
+    constexpr int SB = odce8_t2_sb_bytes<TYPE>();
+    const size_t row_bytes = (size_t) nsb * SB;
+    float acc[RB];
+    #pragma unroll
+    for (int r = 0; r < RB; ++r) acc[r] = 0.0f;
+
+    #pragma unroll 2
+    for (int sb = 0; sb < nsb; ++sb) {
+        const int2 xq = *reinterpret_cast<const int2 *>(x_q + sb * 256 + lane * 8);
+        const float xs = x_sc[sb * 4 + g];
+        #pragma unroll
+        for (int r = 0; r < RB; ++r) {
+            const int row = row0 + r;
+            if (RB > 1 && row >= M) continue;
+            const uint8_t * blk = W + (size_t) row * row_bytes + (size_t) sb * SB;
+            float eff;
+            uint32_t w0, w1;
+            odce8_t2_load_sb_and_decode<TYPE, false>(blk, lane, nullptr, eff, w0, w1);
+            int isum = odce8_dp4a((int) w0, xq.x, 0);
+            isum = odce8_dp4a((int) w1, xq.y, isum);
+            acc[r] = fmaf(eff * xs, (float) isum, acc[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < RB; ++r) {
+        const int row = row0 + r;
+        if (RB > 1 && row >= M) continue;
+        const float v = odce8_warp_sum(acc[r]);
+        if (lane == 0) dst[row] = v;
+    }
+}
+
+template <int TYPE>
+static __global__ void __launch_bounds__(128) k_odce8_t2_mul_mat_vec_q8_fast(
+        const uint8_t  * __restrict__ W,
+        const int8_t   * __restrict__ x_q,
+        const float    * __restrict__ x_sc,
+        const uint32_t * __restrict__ e8p12_tab,
+        float * __restrict__ dst,
+        int M, int K) {
+    __shared__ __align__(16) uint32_t s_tab[512];
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    odce8_t2_fill_codec_lut<TYPE, false>(s_tab, e8p12_tab, tid, 128);
+    const int row = (int) blockIdx.x * 4 + warp;
+    if (row >= M) return;
+    const int g = lane >> 3;
+    const int nsb = K / QK_ODCE8_SB;
+    constexpr int SB = odce8_t2_sb_bytes<TYPE>();
+    const uint8_t * rp = W + (size_t) row * nsb * SB;
+    float acc = 0.0f;
+    #pragma unroll 2
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t * blk = rp + (size_t) sb * SB;
+        float eff;
+        uint32_t w0, w1;
+        odce8_t2_load_sb_and_decode<TYPE, false>(blk, lane, s_tab, eff, w0, w1);
+        const int2 xq = *reinterpret_cast<const int2 *>(x_q + sb * 256 + lane * 8);
+        const float xs = x_sc[sb * 4 + g];
+        int isum = odce8_dp4a((int) w0, xq.x, 0);
+        isum = odce8_dp4a((int) w1, xq.y, isum);
+        acc = fmaf(eff * xs, (float) isum, acc);
+    }
+    const float v = odce8_warp_sum(acc);
+    if (lane == 0) dst[row] = v;
+}
+
+template <int TYPE, int RB, bool UseLdsPairLut>
+static __global__ void __launch_bounds__(128) k_odce8_t2_mul_mat_vec_q8_persist(
+        const uint8_t  * __restrict__ W,
+        const int8_t   * __restrict__ x_q,
+        const float    * __restrict__ x_sc,
+        const uint32_t * __restrict__ e8p12_tab,
+        float * __restrict__ dst,
+        int M, int K) {
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    void * s_lut = smem_raw;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    odce8_t2_fill_codec_lut<TYPE, UseLdsPairLut>(s_lut, e8p12_tab, tid, 128);
+
+    const int g = lane >> 3;
+    const int nsb = K / QK_ODCE8_SB;
+    const int n_grp = nsb * 4;
+    constexpr int SB = odce8_t2_sb_bytes<TYPE>();
+    const size_t row_bytes = (size_t) nsb * SB;
+    const int tok = blockIdx.y;
+    const int8_t * xq_t = x_q + (size_t) tok * K;
+    const float  * xs_t = x_sc + (size_t) tok * n_grp;
+    float * dst_t = dst + (size_t) tok * M;
+    const int step = (int) gridDim.x * 4 * RB;
+
+    for (int row0 = ((int) blockIdx.x * 4 + warp) * RB; row0 < M; row0 += step) {
+        float acc[RB];
+        #pragma unroll
+        for (int r = 0; r < RB; ++r) acc[r] = 0.0f;
+
+        for (int sb = 0; sb < nsb; ++sb) {
+            const int2 xq = *reinterpret_cast<const int2 *>(xq_t + sb * 256 + lane * 8);
+            const float xs = xs_t[sb * 4 + g];
+            #pragma unroll
+            for (int r = 0; r < RB; ++r) {
+                const int row = row0 + r;
+                if (row >= M) continue;
+                const uint8_t * blk = W + (size_t) row * row_bytes + (size_t) sb * SB;
+                float eff;
+                uint32_t w0, w1;
+                odce8_t2_load_sb_and_decode<TYPE, UseLdsPairLut>(blk, lane, s_lut, eff, w0, w1);
+                int isum = odce8_dp4a((int) w0, xq.x, 0);
+                isum = odce8_dp4a((int) w1, xq.y, isum);
+                acc[r] = fmaf(eff * xs, (float) isum, acc[r]);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < RB; ++r) {
+            const int row = row0 + r;
+            if (row >= M) continue;
+            const float v = odce8_warp_sum(acc[r]);
+            if (lane == 0) dst_t[row] = v;
+        }
+    }
+}
+
+struct Odce8T2TuneCfg {
+    int decode_mode = 0;      // 0=direct, 1=persist_rb1, 2=persist_rb2
+    int decode_blocks = 256;
+    int decode_pairlut = 0;
+    int prefill_pairlut = 0;
+    int wmma_mode = 0;        // 0=tiled, 1=legacy
+    int prefill_tile = 2;     // 0=32x128, 1=64x128, 2=128x128
+    bool loaded = false;
+};
+
+static Odce8T2TuneCfg g_odce8_t2_tune[GGML_CUDA_MAX_DEVICES][4]; // idx = type - 47 (47..50)
+static std::mutex g_odce8_t2_tune_mtx;
+
+static Odce8T2TuneCfg odce8_t2_default_tune(int type, int cu_count) {
+    Odce8T2TuneCfg t;
+    t.decode_mode = 3; // nolut_rb1 default (0 LDS, 0 sync, 0 shuffles)
+    t.decode_blocks = std::max(64, cu_count * 4);
+    t.decode_pairlut = (type == 48) ? 1 : 0;
+    t.prefill_pairlut = 0;
+    t.wmma_mode = 0;
+    t.prefill_tile = 1; // 64x128 default on RDNA4
+    return t;
+}
+
+static std::string odce8_cache_dir() {
+    if (const char * e = std::getenv("OCTAQUANTA_CACHE_DIR")) {
+        if (e[0] != '\0') return std::string(e);
+    }
+#if defined(_WIN32)
+    if (const char * e = std::getenv("LOCALAPPDATA")) {
+        if (e[0] != '\0') return std::string(e) + "\\OctaQuanta\\cache";
+    }
+    return "octaquanta_cache";
+#else
+    if (const char * e = std::getenv("XDG_CACHE_HOME")) {
+        if (e[0] != '\0') return std::string(e) + "/octaquanta";
+    }
+    if (const char * e = std::getenv("HOME")) {
+        if (e[0] != '\0') return std::string(e) + "/.cache/octaquanta";
+    }
+    return ".octaquanta_cache";
+#endif
+}
+
+static inline void odce8_ev_create(cudaEvent_t * ev) {
+#if defined(GGML_USE_HIP)
+    (void) hipEventCreate(ev);
+#else
+    (void) cudaEventCreate(ev);
+#endif
+}
+
+static inline float odce8_ev_elapsed(cudaEvent_t e0, cudaEvent_t e1) {
+    float ms = 1e9f;
+#if defined(GGML_USE_HIP)
+    (void) hipEventElapsedTime(&ms, e0, e1);
+#else
+    (void) cudaEventElapsedTime(&ms, e0, e1);
+#endif
+    return ms;
+}
+
+template <int TYPE>
+static float odce8_t2_bench_dec(
+        const uint8_t * W, const int8_t * x_q, const float * x_sc, const uint32_t * e12,
+        float * dst, int M, int K, int dmode, int blocks, int pairlut, cudaStream_t stream) {
+    auto launch = [&]() {
+        if (dmode == 3) {
+            dim3 grid((M + 3) / 4, 1, 1);
+            k_odce8_t2_mul_mat_vec_q8_nolut<TYPE, 1><<<grid, 128, 0, stream>>>(W, x_q, x_sc, dst, M, K);
+        } else if (dmode == 4) {
+            dim3 grid((M + 7) / 8, 1, 1);
+            k_odce8_t2_mul_mat_vec_q8_nolut<TYPE, 2><<<grid, 128, 0, stream>>>(W, x_q, x_sc, dst, M, K);
+        } else if (dmode == 0) {
+            dim3 grid((M + 3) / 4, 1, 1);
+            if constexpr (TYPE == 49) {
+                k_odce8_t2_mul_mat_vec_q8_fast<TYPE><<<grid, 128, 0, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+            } else {
+                k_odce8_t2_mul_mat_vec_q8<TYPE><<<grid, 128, 0, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+            }
+        } else {
+            const bool is_rb2 = (dmode == 2);
+            const int nblk = is_rb2 ? std::min(blocks, (M + 7) / 8) : std::min(blocks, (M + 3) / 4);
+            dim3 grid(nblk, 1, 1);
+            if constexpr (TYPE == 48 || TYPE == 49) {
+                if (pairlut) {
+                    constexpr size_t kS = odce8_t2_lut_bytes<TYPE, true>();
+                    if (is_rb2) k_odce8_t2_mul_mat_vec_q8_persist<TYPE, 2, true><<<grid, 128, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+                    else        k_odce8_t2_mul_mat_vec_q8_persist<TYPE, 1, true><<<grid, 128, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+                } else {
+                    constexpr size_t kS = odce8_t2_lut_bytes<TYPE, false>();
+                    if (is_rb2) k_odce8_t2_mul_mat_vec_q8_persist<TYPE, 2, false><<<grid, 128, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+                    else        k_odce8_t2_mul_mat_vec_q8_persist<TYPE, 1, false><<<grid, 128, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+                }
+            } else {
+                constexpr size_t kS = odce8_t2_lut_bytes<TYPE, true>();
+                if (is_rb2) k_odce8_t2_mul_mat_vec_q8_persist<TYPE, 2, true><<<grid, 128, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+                else        k_odce8_t2_mul_mat_vec_q8_persist<TYPE, 1, true><<<grid, 128, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+            }
+        }
+    };
+    launch();
+    cudaEvent_t ev0, ev1;
+    odce8_ev_create(&ev0); odce8_ev_create(&ev1);
+    (void) cudaEventRecord(ev0, stream);
+    for (int i = 0; i < 6; ++i) launch();
+    (void) cudaEventRecord(ev1, stream);
+    (void) cudaEventSynchronize(ev1);
+    const float ms = odce8_ev_elapsed(ev0, ev1);
+    (void) cudaEventDestroy(ev0); (void) cudaEventDestroy(ev1);
+    return ms;
+}
+
+template <int TYPE>
+static void odce8_t2_launch_wmma_tiled(
+        const uint8_t * W, const int8_t * x_q, const float * x_sc, const uint32_t * e12,
+        float * dst, int M, int K, int T, int nsb, int use_pair, int tile_mode, cudaStream_t stream);
+
+template <int TYPE>
+static float odce8_t2_bench_pf(
+        const uint8_t * W, const int8_t * x_q, const float * x_sc, const uint32_t * e12,
+        float * dst, int M, int K, int T, int use_pair, int tile_mode, cudaStream_t stream) {
+    const int nsb = K / QK_ODCE8_SB;
+    odce8_t2_launch_wmma_tiled<TYPE>(W, x_q, x_sc, e12, dst, M, K, T, nsb, use_pair, tile_mode, stream);
+    cudaEvent_t ev0, ev1;
+    odce8_ev_create(&ev0); odce8_ev_create(&ev1);
+    (void) cudaEventRecord(ev0, stream);
+    for (int i = 0; i < 4; ++i) odce8_t2_launch_wmma_tiled<TYPE>(W, x_q, x_sc, e12, dst, M, K, T, nsb, use_pair, tile_mode, stream);
+    (void) cudaEventRecord(ev1, stream);
+    (void) cudaEventSynchronize(ev1);
+    const float ms = odce8_ev_elapsed(ev0, ev1);
+    (void) cudaEventDestroy(ev0); (void) cudaEventDestroy(ev1);
+    return ms;
+}
+
+template <int TYPE>
+static Odce8T2TuneCfg odce8_t2_get_tune(
+        ggml_backend_cuda_context & ctx,
+        const uint8_t * W, int M, int K, int T_hint, bool is_prefill) {
+    const int dev = ctx.device;
+    const int idx = TYPE - 47;
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || idx < 0 || idx >= 4) {
+        return odce8_t2_default_tune(TYPE, 64);
+    }
+    if (g_odce8_t2_tune[dev][idx].loaded) return g_odce8_t2_tune[dev][idx];
+
+    static const int at_mode = []() {
+        const char * e = std::getenv("ODCE8_AUTOTUNE");
+        if (e && e[0] == '0') return 0;
+        if (e && std::strcmp(e, "force") == 0) return 2;
+        return 1;
+    }();
+    cudaDeviceProp prop{};
+    const int phys = ggml_cuda_info().devices[dev].physical_device;
+    int cu_count = 64;
+    std::string arch = "gpu";
+    if (cudaGetDeviceProperties(&prop, phys) == cudaSuccess) {
+        cu_count = std::max(1, prop.multiProcessorCount);
+#if defined(GGML_USE_HIP)
+        if (prop.gcnArchName[0] != '\0') arch = prop.gcnArchName;
+        const auto colon = arch.find(':');
+        if (colon != std::string::npos) arch = arch.substr(0, colon);
+#else
+        arch = "sm_" + std::to_string(prop.major) + std::to_string(prop.minor);
+#endif
+    }
+    if (at_mode == 0) {
+        std::lock_guard<std::mutex> lk(g_odce8_t2_tune_mtx);
+        g_odce8_t2_tune[dev][idx] = odce8_t2_default_tune(TYPE, cu_count);
+        g_odce8_t2_tune[dev][idx].loaded = true;
+        return g_odce8_t2_tune[dev][idx];
+    }
+
+    const std::string cdir = odce8_cache_dir();
+    char fname[128];
+    std::snprintf(fname, sizeof(fname), "llama_odce8_v3_%s_cu%d_t%d.cfg", arch.c_str(), cu_count, TYPE);
+    const std::filesystem::path cpath = std::filesystem::path(cdir) / fname;
+
+    // Fast path: load cached profile (< 1 ms)
+    std::error_code ec;
+    if (at_mode != 2 && std::filesystem::exists(cpath, ec) && !ec) {
+        std::lock_guard<std::mutex> lk(g_odce8_t2_tune_mtx);
+        if (g_odce8_t2_tune[dev][idx].loaded) return g_odce8_t2_tune[dev][idx];
+        std::ifstream ifs(cpath);
+        std::string line;
+        bool ok_hdr = false;
+        Odce8T2TuneCfg cfg = odce8_t2_default_tune(TYPE, cu_count);
+        while (std::getline(ifs, line)) {
+            if (line == "schema=3") ok_hdr = true;
+            else if (std::sscanf(line.c_str(), "cfg=%d,%d,%d,%d,%d,%d",
+                     &cfg.decode_mode, &cfg.decode_blocks, &cfg.decode_pairlut, &cfg.prefill_pairlut, &cfg.wmma_mode, &cfg.prefill_tile) == 6) {
+                cfg.loaded = true;
+            }
+        }
+        if (ok_hdr && cfg.loaded) {
+            g_odce8_t2_tune[dev][idx] = cfg;
+            GGML_LOG_INFO("[OctaQuanta AutoTune] Loaded cached profile v3 (t=%d, %s, %d CUs, dm=%d, tile=%d, pair=%d) from %s\n",
+                          TYPE, arch.c_str(), cu_count, cfg.decode_mode, cfg.prefill_tile, cfg.prefill_pairlut, cpath.string().c_str());
+            return cfg;
+        }
+    }
+
+    // Never auto-tune during graph capture or on tiny matrices
+    if (odce8_stream_is_capturing(ctx.stream()) || M < 4096 || K < 4096 || W == nullptr) {
+        return odce8_t2_default_tune(TYPE, cu_count);
+    }
+
+    std::lock_guard<std::mutex> lk(g_odce8_t2_tune_mtx);
+    if (g_odce8_t2_tune[dev][idx].loaded) return g_odce8_t2_tune[dev][idx];
+
+    const int tm = std::min(M, 6656);
+    const int tt = 512;
+    const int nsb = K / QK_ODCE8_SB;
+    const int n_grp = nsb * 4;
+    int8_t * d_xq = nullptr;
+    float  * d_xs = nullptr;
+    float  * d_out = nullptr;
+    if (cudaMalloc(&d_xq, (size_t) tt * K) != cudaSuccess ||
+        cudaMalloc(&d_xs, (size_t) tt * n_grp * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_out, (size_t) tt * tm * sizeof(float)) != cudaSuccess) {
+        if (d_xq) (void) cudaFree(d_xq);
+        if (d_xs) (void) cudaFree(d_xs);
+        if (d_out) (void) cudaFree(d_out);
+        g_odce8_t2_tune[dev][idx] = odce8_t2_default_tune(TYPE, cu_count);
+        g_odce8_t2_tune[dev][idx].loaded = true;
+        return g_odce8_t2_tune[dev][idx];
+    }
+    cudaStream_t stream = ctx.stream();
+    const uint32_t * e12 = (TYPE == 47) ? odce8_get_e8p12_tab(ctx) : nullptr;
+    (void) cudaMemsetAsync(d_xq, 0x01, (size_t) tt * K, stream);
+    (void) cudaMemsetAsync(d_xs, 0x00, (size_t) tt * n_grp * sizeof(float), stream);
+
+    cudaEvent_t t0, t1;
+    odce8_ev_create(&t0); odce8_ev_create(&t1);
+    (void) cudaEventRecord(t0, stream);
+
+    Odce8T2TuneCfg best = odce8_t2_default_tune(TYPE, cu_count);
+    const int b4 = std::max(64, cu_count * 4);
+    const int b8 = std::max(128, cu_count * 8);
+    float best_dec = 1e9f;
+    auto try_d = [&](int dm, int blk, int pl) {
+        const float ms = odce8_t2_bench_dec<TYPE>(W, d_xq, d_xs, e12, d_out, tm, K, dm, blk, pl, stream);
+        if (ms < best_dec) { best_dec = ms; best.decode_mode = dm; best.decode_blocks = blk; best.decode_pairlut = pl; }
+    };
+    try_d(0, b4, 0);
+    try_d(3, b4, 0); // nolut_rb1 (0 LDS, 0 sync, 0 shuffles)
+    try_d(4, b4, 0); // nolut_rb2 (0 LDS, 0 sync, 0 shuffles)
+    if constexpr (TYPE == 48 || TYPE == 49) {
+        try_d(2, b8, 1);
+    } else {
+        try_d(2, b8, 0);
+    }
+    if (odce8_has_amd_wmma_dev(ctx)) {
+        float best_pf = 1e9f;
+        auto try_pf = [&](int tile, int pl) {
+            const float ms = odce8_t2_bench_pf<TYPE>(W, d_xq, d_xs, e12, d_out, tm, K, tt, pl, tile, stream);
+            if (ms < best_pf) { best_pf = ms; best.prefill_tile = tile; best.prefill_pairlut = pl; }
+        };
+        try_pf(0, 0);
+        try_pf(1, 0);
+        if constexpr (TYPE == 48 || TYPE == 49) {
+            try_pf(0, 1);
+            try_pf(1, 1);
+        }
+    }
+    best.wmma_mode = 0;
+    best.loaded = true;
+
+    (void) cudaEventRecord(t1, stream);
+    (void) cudaEventSynchronize(t1);
+    const float tune_ms = odce8_ev_elapsed(t0, t1);
+    (void) cudaEventDestroy(t0); (void) cudaEventDestroy(t1);
+    (void) cudaFree(d_xq); (void) cudaFree(d_xs); (void) cudaFree(d_out);
+
+    g_odce8_t2_tune[dev][idx] = best;
+    try {
+        std::filesystem::create_directories(cdir);
+        std::ofstream ofs(cpath);
+        if (ofs) {
+            ofs << "schema=3\n"
+                << "gpu_arch=" << arch << "\n"
+                << "cu_count=" << cu_count << "\n"
+                << "type=" << TYPE << "\n"
+                << "cfg=" << best.decode_mode << "," << best.decode_blocks << ","
+                << best.decode_pairlut << "," << best.prefill_pairlut << "," << best.wmma_mode << "," << best.prefill_tile << "\n";
+            GGML_LOG_INFO("[OctaQuanta AutoTune] Tuned & cached v3 (t=%d, %s, %d CUs, dm=%d, tile=%d, pair=%d) in %.0f ms -> %s\n",
+                          TYPE, arch.c_str(), cu_count, best.decode_mode, best.prefill_tile, best.prefill_pairlut, tune_ms, cpath.string().c_str());
+        }
+    } catch (...) {
+    }
+    return best;
+}
+
+template <int TYPE>
+static void odce8_t2_launch_vec_q8(
+        ggml_backend_cuda_context & ctx,
+        const uint8_t * W, const int8_t * x_q, const float * x_sc, const uint32_t * e12,
+        float * dst, int M, int K, int T, cudaStream_t stream) {
+    static const int env_no_p = []() { const char * e = std::getenv("ODCE8_T2_NO_PERSIST"); return e ? ((e[0] == '1') ? 1 : 0) : -1; }();
+    static const int env_rb2  = []() { const char * e = std::getenv("ODCE8_T2_GEMV_RB2");   return e ? ((e[0] == '1') ? 1 : 0) : -1; }();
+    static const int env_blk  = []() { const char * e = std::getenv("ODCE8_T2_PERSIST_BLOCKS"); return e ? std::atoi(e) : 0; }();
+    static const int env_pl25 = []() { const char * e = std::getenv("ODCE8_T2_QTIP25_PAIRLUT"); return e ? ((e[0] == '0') ? 0 : 1) : -1; }();
+    static const int env_pl30 = []() { const char * e = std::getenv("ODCE8_T2_QTIP30_PAIRLUT"); return e ? ((e[0] == '0') ? 0 : 1) : -1; }();
+
+    static const int env_dmode = []() { const char * e = std::getenv("ODCE8_T2_DMODE"); return e ? std::atoi(e) : -1; }();
+    const Odce8T2TuneCfg cfg = odce8_t2_get_tune<TYPE>(ctx, W, M, K, T, false);
+    int dmode = (env_dmode >= 0) ? env_dmode : cfg.decode_mode;
+    if (env_dmode < 0) {
+        if (env_no_p == 1) dmode = 0;
+        else if (env_no_p == 0 && dmode == 0) dmode = (env_rb2 == 1) ? 2 : 1;
+        if (env_rb2 == 1 && (dmode == 1 || dmode == 2)) dmode = 2;
+        else if (env_rb2 == 0 && (dmode == 1 || dmode == 2)) dmode = 1;
+    }
+
+    if (T == 1 && dmode == 3) {
+        dim3 ngrid((M + 3) / 4, 1, 1);
+        k_odce8_t2_mul_mat_vec_q8_nolut<TYPE, 1><<<ngrid, 128, 0, stream>>>(W, x_q, x_sc, dst, M, K);
+        return;
+    }
+    if (T == 1 && dmode == 4) {
+        dim3 ngrid((M + 7) / 8, 1, 1);
+        k_odce8_t2_mul_mat_vec_q8_nolut<TYPE, 2><<<ngrid, 128, 0, stream>>>(W, x_q, x_sc, dst, M, K);
+        return;
+    }
+    if (T == 1 && (dmode == 1 || dmode == 2)) {
+        const int max_b = (env_blk > 0) ? env_blk : cfg.decode_blocks;
+        const bool is_rb2 = (dmode == 2);
+        const int nblk = is_rb2 ? std::min(max_b, (M + 7) / 8) : std::min(max_b, (M + 3) / 4);
+        dim3 pgrid(nblk, 1, 1);
+        if constexpr (TYPE == 48 || TYPE == 49) {
+            const int ep = (TYPE == 48) ? env_pl25 : env_pl30;
+            const int use_p = (ep >= 0) ? ep : cfg.decode_pairlut;
+            if (use_p) {
+                constexpr size_t kS = odce8_t2_lut_bytes<TYPE, true>();
+                if (is_rb2) k_odce8_t2_mul_mat_vec_q8_persist<TYPE, 2, true><<<pgrid, 128, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+                else        k_odce8_t2_mul_mat_vec_q8_persist<TYPE, 1, true><<<pgrid, 128, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+            } else {
+                constexpr size_t kS = odce8_t2_lut_bytes<TYPE, false>();
+                if (is_rb2) k_odce8_t2_mul_mat_vec_q8_persist<TYPE, 2, false><<<pgrid, 128, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+                else        k_odce8_t2_mul_mat_vec_q8_persist<TYPE, 1, false><<<pgrid, 128, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+            }
+        } else {
+            constexpr size_t kS = odce8_t2_lut_bytes<TYPE, true>();
+            if (is_rb2) k_odce8_t2_mul_mat_vec_q8_persist<TYPE, 2, true><<<pgrid, 128, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+            else        k_odce8_t2_mul_mat_vec_q8_persist<TYPE, 1, true><<<pgrid, 128, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+        }
+        return;
+    }
+    if (T == 1 && TYPE == 49) {
+        dim3 fgrid((M + 3) / 4, 1, 1);
+        k_odce8_t2_mul_mat_vec_q8_fast<TYPE><<<fgrid, 128, 0, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+        return;
+    }
+    dim3 grid((M + 3) / 4, T, 1);
+    k_odce8_t2_mul_mat_vec_q8<TYPE><<<grid, 128, 0, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+}
+
 void ggml_cuda_op_odce8_mul_mat_vec(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst) {
     odce8_log_device_once(ctx);
-    if (src0->type == GGML_TYPE_ODCE8_QTIP25) odce8_ensure_qtip_pair_luts(ctx.device);
+    if ((src0->type == GGML_TYPE_ODCE8_QTIP25 || src0->type == GGML_TYPE_ODCE8_QTIP30) &&
+        !odce8_stream_is_capturing(ctx.stream())) {
+        odce8_ensure_qtip_pair_luts(ctx.device);
+    }
+    if (src0->type == GGML_TYPE_ODCE8_E8P12 && !odce8_stream_is_capturing(ctx.stream())) {
+        odce8_ensure_e8p12_const(ctx.device);
+    }
     const int K = (int) src0->ne[0];
     const int M = (int) src0->ne[1];
     const int T = (int) src1->ne[1];
@@ -1591,17 +2323,13 @@ void ggml_cuda_op_odce8_mul_mat_vec(
             dim3 qgrid(nsb, T, 1);
             k_odce8_quant_x_i8_g64<<<qgrid, 128, 0, stream>>>((const float *) src1->data, x_q.get(), x_sc.get(), n_grp, T);
             if (src0->type == GGML_TYPE_ODCE8_E8P12) {
-                k_odce8_t2_mul_mat_vec_q8<47><<<grid, block, 0, stream>>>(
-                    (const uint8_t *) src0->data, x_q.get(), x_sc.get(), odce8_get_e8p12_tab(ctx), (float *) dst->data, M, K);
+                odce8_t2_launch_vec_q8<47>(ctx, (const uint8_t *) src0->data, x_q.get(), x_sc.get(), odce8_get_e8p12_tab(ctx), (float *) dst->data, M, K, T, stream);
             } else if (src0->type == GGML_TYPE_ODCE8_QTIP25) {
-                k_odce8_t2_mul_mat_vec_q8<48><<<grid, block, 0, stream>>>(
-                    (const uint8_t *) src0->data, x_q.get(), x_sc.get(), nullptr, (float *) dst->data, M, K);
+                odce8_t2_launch_vec_q8<48>(ctx, (const uint8_t *) src0->data, x_q.get(), x_sc.get(), nullptr, (float *) dst->data, M, K, T, stream);
             } else if (src0->type == GGML_TYPE_ODCE8_S4K) {
-                k_odce8_t2_mul_mat_vec_q8<50><<<grid, block, 0, stream>>>(
-                    (const uint8_t *) src0->data, x_q.get(), x_sc.get(), nullptr, (float *) dst->data, M, K);
+                odce8_t2_launch_vec_q8<50>(ctx, (const uint8_t *) src0->data, x_q.get(), x_sc.get(), nullptr, (float *) dst->data, M, K, T, stream);
             } else {
-                k_odce8_t2_mul_mat_vec_q8<49><<<grid, block, 0, stream>>>(
-                    (const uint8_t *) src0->data, x_q.get(), x_sc.get(), nullptr, (float *) dst->data, M, K);
+                odce8_t2_launch_vec_q8<49>(ctx, (const uint8_t *) src0->data, x_q.get(), x_sc.get(), nullptr, (float *) dst->data, M, K, T, stream);
             }
         } else {
             if (src0->type == GGML_TYPE_ODCE8_E8P12) {
@@ -2178,18 +2906,19 @@ static __device__ __forceinline__ float odce8_act_eval(float g, int act_type) {
 }
 
 static __global__ void __launch_bounds__(256) k_odce8_rht_act_rht_b256(
-        const float * __restrict__ gu_rot,
+        const float * __restrict__ g_rot,
+        const float * __restrict__ u_rot,
         const int8_t * __restrict__ signs,
         float * __restrict__ act_rot,
-        int I, int64_t KT, int act_type) {
+        int I, int act_type) {
     __shared__ float sh_g[256];
     __shared__ float sh_u[256];
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int64_t idx = blockIdx.x;
     const int off     = blockIdx.y * 256;
-    const float * gb  = gu_rot + idx * I + off;
-    const float * ub  = gu_rot + (KT + idx) * I + off;
+    const float * gb  = g_rot + idx * I + off;
+    const float * ub  = u_rot + idx * I + off;
     const int8_t * sb = signs + off;
 
     sh_g[tid] = odce8_warp_fwht32(gb[tid], lane);
@@ -2238,18 +2967,19 @@ static __global__ void __launch_bounds__(256) k_odce8_rht_act_rht_b256(
 }
 
 static __global__ void k_odce8_rht_swiglu_rht(
-        const float * __restrict__ gu_rot,
+        const float * __restrict__ g_rot,
+        const float * __restrict__ u_rot,
         const int8_t * __restrict__ signs,
         float * __restrict__ act_rot,
-        int I, int64_t KT, int act_type) {
+        int I, int act_type) {
     extern __shared__ float smem[];
     float * sh_g = smem;
     float * sh_u = smem + I;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int64_t idx = blockIdx.x;
-    const float * gb = gu_rot + idx * I;
-    const float * ub = gu_rot + (KT + idx) * I;
+    const float * gb = g_rot + idx * I;
+    const float * ub = u_rot + idx * I;
     const float inv_sqrt_I = rsqrtf((float) I);
 
     const bool use_warp32 = ((I & 31) == 0);
@@ -2330,19 +3060,22 @@ static __global__ void k_odce8_rht_swiglu_rht(
 void ggml_cuda_op_odce8_rht_swiglu_rht(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * gu_rot = dst->src[0];
     const ggml_tensor * signs  = dst->src[1];
+    const ggml_tensor * up_rot = dst->src[2];
     const int act_type = ggml_get_op_params_i32(dst, 0);
     const int blk      = ggml_get_op_params_i32(dst, 1);
     const int I = (int) gu_rot->ne[0];
     const int64_t KT = gu_rot->ne[1] * gu_rot->ne[2];
+    const float * g_ptr = (const float *) gu_rot->data;
+    const float * u_ptr = up_rot ? (const float *) up_rot->data : (g_ptr + KT * I);
     if (blk == 256) {
         dim3 grid((unsigned int) KT, (unsigned int) (I / 256), 1);
         k_odce8_rht_act_rht_b256<<<grid, 256, 0, ctx.stream()>>>(
-            (const float *) gu_rot->data, (const int8_t *) signs->data, (float *) dst->data, I, KT, act_type);
+            g_ptr, u_ptr, (const int8_t *) signs->data, (float *) dst->data, I, act_type);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
     k_odce8_rht_swiglu_rht<<<KT, 256, (size_t) (2 * I) * sizeof(float), ctx.stream()>>>(
-        (const float *) gu_rot->data, (const int8_t *) signs->data, (float *) dst->data, I, KT, act_type);
+        g_ptr, u_ptr, (const int8_t *) signs->data, (float *) dst->data, I, act_type);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -4037,12 +4770,279 @@ static inline bool odce8_is_tier2_type(ggml_type t) {
     return t == GGML_TYPE_ODCE8_E8P12 || t == GGML_TYPE_ODCE8_QTIP25 || t == GGML_TYPE_ODCE8_QTIP30 || t == GGML_TYPE_ODCE8_S4K;
 }
 
+// LDS-Tiled Coalesced RDNA4/RDNA3 INT8 WMMA Prefill GEMM for Tier 2 (47/48/49/50)
+// Supports 32x64 (128t), 32x128 (256t), 64x128 (256t, 4 C-tiles/w), and 128x128 (256t, 8 C-tiles/w)!
+template <int TYPE, int BM, int BN, int WM_TILES, int WN_TILES, bool UseLdsPairLut>
+static __global__ void __launch_bounds__((BM / (16 * WM_TILES)) * (BN / (16 * WN_TILES)) * 32) k_odce8_t2_mul_mat_wmma_tiled(
+        const uint8_t  * __restrict__ w,
+        const int8_t   * __restrict__ x_q,
+        const float    * __restrict__ x_sc,
+        const uint32_t * __restrict__ e8p12_tab,
+        float          * __restrict__ dst,
+        int M, int K, int T, int nsb) {
+#if defined(AMD_WMMA_AVAILABLE)
+    constexpr int kWarpsM = BM / (16 * WM_TILES);
+    constexpr int kWarpsN = BN / (16 * WN_TILES);
+    constexpr int kWarps  = kWarpsM * kWarpsN;
+    constexpr int kBS     = kWarps * 32;
+
+    constexpr int kGChunk = 1;
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    int8_t * s_w   = reinterpret_cast<int8_t *>(smem_raw);
+    int8_t * s_xq  = s_w + (4 * BM * 72);
+    float  * s_eff = reinterpret_cast<float *>(s_xq + (kGChunk * BN * 72));
+    float  * s_xs  = s_eff + (4 * BM);
+    void   * s_lut = reinterpret_cast<void *>(s_xs + (kGChunk * BN));
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g_l  = lane >> 3;
+    const int in_g = (lane & 7) * 8;
+    odce8_t2_fill_codec_lut<TYPE, UseLdsPairLut>(s_lut, e8p12_tab, tid, kBS);
+
+    const int wm = warp / kWarpsN;
+    const int wn = warp % kWarpsN;
+    const int l16 = lane & 15;
+    const int half_id = lane >> 4;
+    const int row_base = (int) blockIdx.x * BM;
+    const int t_base   = (int) blockIdx.y * BN;
+    const int n_grp = nsb * 4;
+    constexpr size_t SB = (size_t) odce8_t2_sb_bytes<TYPE>();
+    const size_t row_bytes = (size_t) nsb * SB;
+
+    odce8_floatx8_t c[WM_TILES][WN_TILES];
+    #pragma unroll
+    for (int mi = 0; mi < WM_TILES; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < WN_TILES; ++ni) {
+            c[mi][ni] = odce8_zero_float8();
+        }
+    }
+
+    for (int sb = 0; sb < nsb; ++sb) {
+        // Phase A: each warp decodes 1 contiguous row per iteration (100% coalesced W load)
+        for (int r = warp; r < BM; r += kWarps) {
+            const int gr = row_base + r;
+            if (gr < M) {
+                const uint8_t * blk = w + (size_t) gr * row_bytes + (size_t) sb * SB;
+                float eff;
+                uint32_t w0, w1;
+                odce8_t2_load_sb_and_decode<TYPE, UseLdsPairLut>(blk, lane, s_lut, eff, w0, w1);
+                *reinterpret_cast<uint2 *>(s_w + ((g_l * BM + r) * 72) + in_g) = make_uint2(w0, w1);
+                if ((lane & 7) == 0) s_eff[g_l * BM + r] = eff;
+            } else {
+                *reinterpret_cast<uint2 *>(s_w + ((g_l * BM + r) * 72) + in_g) = make_uint2(0u, 0u);
+                if ((lane & 7) == 0) s_eff[g_l * BM + r] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int g0 = 0; g0 < 4; g0 += kGChunk) {
+            // Phase B: coalesced 128-bit uint4 loads of (kGChunk * BN * 64 B) into s_xq
+            for (int c_g = 0; c_g < kGChunk; ++c_g) {
+                const int g_ld = g0 + c_g;
+                const int k_g_base = sb * 256 + g_ld * 64;
+                int8_t * s_xq_g = s_xq + c_g * BN * 72;
+                float  * s_xs_g = s_xs + c_g * BN;
+                for (int idx = tid; idx < BN * 4; idx += kBS) {
+                    const int tok_l = idx >> 2;
+                    const int u4_l  = idx & 3;
+                    const int gt = t_base + tok_l;
+                    uint4 val = make_uint4(0u, 0u, 0u, 0u);
+                    if (gt < T) {
+                        val = *reinterpret_cast<const uint4 *>(x_q + (size_t) gt * K + k_g_base + u4_l * 16);
+                    }
+                    uint2 * dst2 = reinterpret_cast<uint2 *>(s_xq_g + tok_l * 72 + u4_l * 16);
+                    dst2[0] = make_uint2(val.x, val.y);
+                    dst2[1] = make_uint2(val.z, val.w);
+                }
+                if (tid < BN) {
+                    const int gt = t_base + tid;
+                    s_xs_g[tid] = (gt < T) ? x_sc[(size_t) gt * n_grp + sb * 4 + g_ld] : 0.0f;
+                }
+            }
+            __syncthreads();
+
+            // Phase C: pure LDS -> WMMA compute across kGChunk groups per barrier!
+            const int w_r_base = wm * (16 * WM_TILES);
+            const int w_t_base = wn * (16 * WN_TILES);
+            #pragma unroll
+            for (int c_g = 0; c_g < kGChunk; ++c_g) {
+                const int g = g0 + c_g;
+                const int8_t * s_xq_g = s_xq + c_g * BN * 72;
+                const float  * s_xs_g = s_xs + c_g * BN;
+                float er_tab[WM_TILES][8];
+                #pragma unroll
+                for (int mi = 0; mi < WM_TILES; ++mi) {
+                    const int mr = g * BM + w_r_base + mi * 16;
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        er_tab[mi][l] = s_eff[mr + odce8_wmma_row_off(l, half_id)];
+                    }
+                }
+#if defined(AMD_WMMA_128B_AVAILABLE)
+                odce8_i32x2_t a_frag[WM_TILES][4];
+                #pragma unroll
+                for (int mi = 0; mi < WM_TILES; ++mi) {
+                    const int8_t * ap = s_w + ((g * BM + w_r_base + mi * 16 + l16) * 72) + half_id * 8;
+                    #pragma unroll
+                    for (int step = 0; step < 4; ++step) {
+                        a_frag[mi][step] = *reinterpret_cast<const odce8_i32x2_t *>(ap + step * 16);
+                    }
+                }
+                #pragma unroll
+                for (int ni = 0; ni < WN_TILES; ++ni) {
+                    const int tn = w_t_base + ni * 16 + l16;
+                    const float xsn = s_xs_g[tn];
+                    const int8_t * bp = s_xq_g + tn * 72 + half_id * 8;
+                    odce8_i32x8_t blk_c[WM_TILES];
+                    #pragma unroll
+                    for (int mi = 0; mi < WM_TILES; ++mi) blk_c[mi] = odce8_zero_i32x8();
+                    #pragma unroll
+                    for (int step = 0; step < 4; ++step) {
+                        const odce8_i32x2_t b_frag = *reinterpret_cast<const odce8_i32x2_t *>(bp + step * 16);
+                        #pragma unroll
+                        for (int mi = 0; mi < WM_TILES; ++mi) {
+                            blk_c[mi] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_frag[mi][step], true, b_frag, blk_c[mi], false);
+                        }
+                    }
+                    #pragma unroll
+                    for (int mi = 0; mi < WM_TILES; ++mi) {
+                        #pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            c[mi][ni][l] = fmaf((float) blk_c[mi][l], er_tab[mi][l] * xsn, c[mi][ni][l]);
+                        }
+                    }
+                }
+#else
+                #pragma unroll
+                for (int ni = 0; ni < WN_TILES; ++ni) {
+                    const int tn = w_t_base + ni * 16 + l16;
+                    const float xsn = s_xs_g[tn];
+                    const int8_t * bp = s_xq_g + tn * 72;
+                    odce8_i32x8_t blk_c[WM_TILES];
+                    #pragma unroll
+                    for (int mi = 0; mi < WM_TILES; ++mi) blk_c[mi] = odce8_zero_i32x8();
+                    #pragma unroll
+                    for (int step = 0; step < 4; ++step) {
+                        const uint2 * bp2 = reinterpret_cast<const uint2 *>(bp + step * 16);
+                        const uint2 b0 = bp2[0], b1 = bp2[1];
+                        const odce8_i32x4_t b_frag = { (int) b0.x, (int) b0.y, (int) b1.x, (int) b1.y };
+                        #pragma unroll
+                        for (int mi = 0; mi < WM_TILES; ++mi) {
+                            const int8_t * ap = s_w + ((g * BM + w_r_base + mi * 16 + l16) * 72) + step * 16;
+                            const uint2 * ap2 = reinterpret_cast<const uint2 *>(ap);
+                            const uint2 a0 = ap2[0], a1 = ap2[1];
+                            const odce8_i32x4_t a_frag = { (int) a0.x, (int) a0.y, (int) a1.x, (int) a1.y };
+                            blk_c[mi] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_frag, true, b_frag, blk_c[mi], false);
+                        }
+                    }
+                    #pragma unroll
+                    for (int mi = 0; mi < WM_TILES; ++mi) {
+                        #pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            c[mi][ni][l] = fmaf((float) blk_c[mi][l], er_tab[mi][l] * xsn, c[mi][ni][l]);
+                        }
+                    }
+                }
+#endif
+            }
+            __syncthreads();
+        }
+    }
+
+    const int w_r_base = row_base + wm * (16 * WM_TILES);
+    const int w_t_base = t_base + wn * (16 * WN_TILES);
+    #pragma unroll
+    for (int ni = 0; ni < WN_TILES; ++ni) {
+        const int ti = w_t_base + ni * 16 + l16;
+        if (ti < T) {
+            #pragma unroll
+            for (int mi = 0; mi < WM_TILES; ++mi) {
+                const int r_base_m = w_r_base + mi * 16;
+                float * out_p = dst + (size_t) ti * M + r_base_m;
+                #pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    const int r_off = odce8_wmma_row_off(l, half_id);
+                    if (r_base_m + r_off < M) out_p[r_off] = c[mi][ni][l];
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, x_q, x_sc, e8p12_tab, dst, M, K, T, nsb);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int TYPE, int BM, int BN, int WM_TILES, int WN_TILES, bool UseLdsPairLut>
+static void odce8_t2_launch_wmma_cfg(
+        const uint8_t * W, const int8_t * x_q, const float * x_sc, const uint32_t * e12,
+        float * dst, int M, int K, int T, int nsb, cudaStream_t stream) {
+    constexpr int kThr = (BM / (16 * WM_TILES)) * (BN / (16 * WN_TILES)) * 32;
+    constexpr int kGChunk = 1;
+    constexpr size_t kLut = odce8_t2_lut_bytes<TYPE, UseLdsPairLut>();
+    constexpr size_t kSmem = (4 * BM * 72) + (kGChunk * BN * 72) + (4 * BM + kGChunk * BN) * sizeof(float) + kLut;
+    static_assert(kSmem <= 65536, "LDS exceeds 64 KiB limit");
+    static std::atomic<bool> attr_set{false};
+    if constexpr (kSmem > 48 * 1024) {
+        if (!attr_set.load(std::memory_order_relaxed)) {
+            (void) cudaFuncSetAttribute(
+                reinterpret_cast<const void *>(k_odce8_t2_mul_mat_wmma_tiled<TYPE, BM, BN, WM_TILES, WN_TILES, UseLdsPairLut>),
+                cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmem);
+            attr_set.store(true, std::memory_order_relaxed);
+        }
+    }
+    dim3 grid((M + BM - 1) / BM, (T + BN - 1) / BN, 1);
+    k_odce8_t2_mul_mat_wmma_tiled<TYPE, BM, BN, WM_TILES, WN_TILES, UseLdsPairLut><<<grid, kThr, kSmem, stream>>>(
+        W, x_q, x_sc, e12, dst, M, K, T, nsb);
+}
+
+template <int TYPE, bool UseLdsPairLut>
+static void odce8_t2_launch_wmma_tiled_impl(
+        const uint8_t * W, const int8_t * x_q, const float * x_sc, const uint32_t * e12,
+        float * dst, int M, int K, int T, int nsb, int tile_mode, cudaStream_t stream) {
+    if (T >= 96) {
+        if (tile_mode == 2 && M >= 128) {
+            // BM=128 never uses 16/32 KB LDS pair-LUT (exceeds 64 KB)
+            odce8_t2_launch_wmma_cfg<TYPE, 128, 128, 2, 4, false>(W, x_q, x_sc, e12, dst, M, K, T, nsb, stream);
+        } else if (tile_mode >= 1 && M >= 64) {
+            odce8_t2_launch_wmma_cfg<TYPE, 64, 128, 1, 4, UseLdsPairLut>(W, x_q, x_sc, e12, dst, M, K, T, nsb, stream);
+        } else {
+            odce8_t2_launch_wmma_cfg<TYPE, 32, 128, 1, 2, UseLdsPairLut>(W, x_q, x_sc, e12, dst, M, K, T, nsb, stream);
+        }
+    } else {
+        odce8_t2_launch_wmma_cfg<TYPE, 32, 64, 1, 2, UseLdsPairLut>(W, x_q, x_sc, e12, dst, M, K, T, nsb, stream);
+    }
+}
+
+template <int TYPE>
+static void odce8_t2_launch_wmma_tiled(
+        const uint8_t * W, const int8_t * x_q, const float * x_sc, const uint32_t * e12,
+        float * dst, int M, int K, int T, int nsb, int use_pair, int tile_mode, cudaStream_t stream) {
+    if constexpr (TYPE == 48 || TYPE == 49) {
+        if (use_pair && tile_mode != 2) odce8_t2_launch_wmma_tiled_impl<TYPE, true>(W, x_q, x_sc, e12, dst, M, K, T, nsb, tile_mode, stream);
+        else                            odce8_t2_launch_wmma_tiled_impl<TYPE, false>(W, x_q, x_sc, e12, dst, M, K, T, nsb, tile_mode, stream);
+    } else {
+        odce8_t2_launch_wmma_tiled_impl<TYPE, false>(W, x_q, x_sc, e12, dst, M, K, T, nsb, tile_mode, stream);
+    }
+}
+
 bool ggml_cuda_op_odce8_mul_mat_wmma(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst) {
     odce8_log_device_once(ctx);
+    if ((src0->type == GGML_TYPE_ODCE8_QTIP25 || src0->type == GGML_TYPE_ODCE8_QTIP30) &&
+        !odce8_stream_is_capturing(ctx.stream())) {
+        odce8_ensure_qtip_pair_luts(ctx.device);
+    }
+    if (src0->type == GGML_TYPE_ODCE8_E8P12 && !odce8_stream_is_capturing(ctx.stream())) {
+        odce8_ensure_e8p12_const(ctx.device);
+    }
     if (odce8_is_tier2_type(src0->type)) {
         const int K = (int) src0->ne[0];
         const int M = (int) src0->ne[1];
@@ -4052,10 +5052,37 @@ bool ggml_cuda_op_odce8_mul_mat_wmma(
         const int n_grp = nsb * 4;
         cudaStream_t stream = ctx.stream();
         if (odce8_has_amd_wmma_dev(ctx) && odce8_use_wmma_i8()) {
+            static const int env_legacy = []() { const char * e = std::getenv("ODCE8_T2_LEGACY_WMMA"); return (e && e[0] == '1') ? 1 : 0; }();
+            static const int env_pl25 = []() { const char * e = std::getenv("ODCE8_T2_QTIP25_PAIRLUT"); return e ? ((e[0] == '0') ? 0 : 1) : -1; }();
+            static const int env_pl30 = []() { const char * e = std::getenv("ODCE8_T2_QTIP30_PAIRLUT"); return e ? ((e[0] == '0') ? 0 : 1) : -1; }();
+            static const int env_tile = []() { const char * e = std::getenv("ODCE8_T2_TILE"); return e ? std::atoi(e) : -1; }();
             ggml_cuda_pool_alloc<int8_t> x_q(ctx.pool(), (size_t) T * K);
             ggml_cuda_pool_alloc<float>  x_sc(ctx.pool(), (size_t) T * n_grp);
             dim3 qgrid(nsb, T, 1);
             k_odce8_quant_x_i8_g64<<<qgrid, 128, 0, stream>>>((const float *) src1->data, x_q.get(), x_sc.get(), n_grp, T);
+            if (!env_legacy) {
+                if (src0->type == GGML_TYPE_ODCE8_E8P12) {
+                    const auto cfg = odce8_t2_get_tune<47>(ctx, (const uint8_t *) src0->data, M, K, T, true);
+                    const int tm = (env_tile >= 0) ? env_tile : cfg.prefill_tile;
+                    odce8_t2_launch_wmma_tiled<47>((const uint8_t *) src0->data, x_q.get(), x_sc.get(), odce8_get_e8p12_tab(ctx), (float *) dst->data, M, K, T, nsb, cfg.prefill_pairlut, tm, stream);
+                } else if (src0->type == GGML_TYPE_ODCE8_QTIP25) {
+                    const auto cfg = odce8_t2_get_tune<48>(ctx, (const uint8_t *) src0->data, M, K, T, true);
+                    const int up = (env_pl25 >= 0) ? env_pl25 : cfg.prefill_pairlut;
+                    const int tm = (env_tile >= 0) ? env_tile : cfg.prefill_tile;
+                    odce8_t2_launch_wmma_tiled<48>((const uint8_t *) src0->data, x_q.get(), x_sc.get(), nullptr, (float *) dst->data, M, K, T, nsb, up, tm, stream);
+                } else if (src0->type == GGML_TYPE_ODCE8_S4K) {
+                    const auto cfg = odce8_t2_get_tune<50>(ctx, (const uint8_t *) src0->data, M, K, T, true);
+                    const int tm = (env_tile >= 0) ? env_tile : cfg.prefill_tile;
+                    odce8_t2_launch_wmma_tiled<50>((const uint8_t *) src0->data, x_q.get(), x_sc.get(), nullptr, (float *) dst->data, M, K, T, nsb, cfg.prefill_pairlut, tm, stream);
+                } else {
+                    const auto cfg = odce8_t2_get_tune<49>(ctx, (const uint8_t *) src0->data, M, K, T, true);
+                    const int up = (env_pl30 >= 0) ? env_pl30 : cfg.prefill_pairlut;
+                    const int tm = (env_tile >= 0) ? env_tile : cfg.prefill_tile;
+                    odce8_t2_launch_wmma_tiled<49>((const uint8_t *) src0->data, x_q.get(), x_sc.get(), nullptr, (float *) dst->data, M, K, T, nsb, up, tm, stream);
+                }
+                CUDA_CHECK(cudaGetLastError());
+                return true;
+            }
             dim3 grid((M + 63) / 64, (T + 31) / 32, 1);
             if (src0->type == GGML_TYPE_ODCE8_E8P12) {
                 k_odce8_t2_mul_mat_wmma_i8<47><<<grid, 128, 0, stream>>>((const uint8_t *) src0->data, x_q.get(), x_sc.get(), odce8_get_e8p12_tab(ctx), (float *) dst->data, M, K, T, nsb);

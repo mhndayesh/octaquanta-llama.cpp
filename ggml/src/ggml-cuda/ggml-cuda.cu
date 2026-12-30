@@ -4329,6 +4329,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_ODCE8_RHT:
             {
                 const int64_t dim = op->src[0]->ne[0];
+                const int32_t blk = ggml_get_op_params_i32(op, 1);
+                if (blk == 256) {
+                    return dim > 0 && (dim % 256) == 0;
+                }
                 const int64_t p2  = dim > 0 ? (dim & -dim) : 0;
                 const int64_t m   = p2 > 0 ? (dim / p2) : 0;
                 return dim > 0 && (m == 1 || m == 3) && (size_t) dim * sizeof(float) <= 49152;
@@ -4336,6 +4340,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_ODCE8_RHT_SWIGLU_RHT:
             {
                 const int64_t I = op->src[0]->ne[0];
+                const int32_t blk = ggml_get_op_params_i32(op, 1);
+                if (blk == 256) {
+                    return I > 0 && (I % 256) == 0;
+                }
                 return I > 0 && (I & (I - 1)) == 0 && (size_t) (2 * I) * sizeof(float) <= 49152;
             }
         case GGML_OP_ODCE8_MOE_GATE_UP:

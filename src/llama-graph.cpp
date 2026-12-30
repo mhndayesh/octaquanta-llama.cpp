@@ -2260,6 +2260,50 @@ ggml_tensor * llm_graph_context::build_ffn(
                  int   il) const {
     const llm_arch arch = model.arch;
 
+    // Fast path: fuse Dense ODCE8 RHT_fwd(shared gate/up) + [gate, up] + RHT_inv/act/RHT_fwd + down + RHT_inv
+    static const bool odce8_fused_dense_ffn = []() {
+        const char * e = std::getenv("ODCE8_FUSED_DENSE_FFN");
+        return (e == nullptr || e[0] != '0');
+    }();
+    if (odce8_fused_dense_ffn &&
+        up && gate && down &&
+        is_odce8_weight_type(up->type) && is_odce8_weight_type(gate->type) && is_odce8_weight_type(down->type) &&
+        type_gate == LLM_FFN_PAR && (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU) &&
+        !up_b && !gate_b && !down_b && !act_scales &&
+        (il < 0 || hparams.swiglu_clamp_shexp[il] <= 1e-6f) &&
+        model.odce8_rht_block_size == 256 && (up->ne[1] % 256) == 0 &&
+        loras->empty()) {
+        const ggml_tensor * up_base   = up->view_src   ? up->view_src   : up;
+        const ggml_tensor * gate_base = gate->view_src ? gate->view_src : gate;
+        const ggml_tensor * down_base = down->view_src ? down->view_src : down;
+        if (model.odce8_hsvd.find(up_base) == model.odce8_hsvd.end() &&
+            model.odce8_hsvd.find(gate_base) == model.odce8_hsvd.end() &&
+            model.odce8_hsvd.find(down_base) == model.odce8_hsvd.end()) {
+            ggml_tensor * s_h     = model.get_odce8_rht_signs(up->ne[0], up);
+            ggml_tensor * s_h_g   = model.get_odce8_rht_signs(gate->ne[0], gate);
+            ggml_tensor * s_i     = model.get_odce8_rht_signs(up->ne[1], up);
+            ggml_tensor * s_i_g   = model.get_odce8_rht_signs(gate->ne[1], gate);
+            ggml_tensor * s_i_d   = model.get_odce8_rht_signs(down->ne[0], down);
+            ggml_tensor * s_h_out = model.get_odce8_rht_signs(down->ne[1], down);
+            if (s_h && s_h == s_h_g && s_i && s_i == s_i_g && s_i == s_i_d && s_h_out &&
+                up->ne[1] == gate->ne[1] && up->ne[1] == down->ne[0] && up->ne[0] == gate->ne[0]) {
+                ggml_tensor * cur_c    = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+                ggml_tensor * cur_rot  = ggml_odce8_rht_ext(ctx0, cur_c, s_h, 0, 256);
+                ggml_tensor * up_rot   = ggml_mul_mat(ctx0, up, cur_rot);
+                cb(up_rot, "ffn_up", il);
+                ggml_tensor * gate_rot = ggml_mul_mat(ctx0, gate, cur_rot);
+                cb(gate_rot, "ffn_gate", il);
+                const int act_type = (type_op == LLM_FFN_GELU) ? 1 : 0;
+                ggml_tensor * act_rot  = ggml_odce8_rht_act_rht_split(ctx0, gate_rot, up_rot, s_i, 256, act_type);
+                cb(act_rot, (type_op == LLM_FFN_GELU) ? "ffn_geglu" : "ffn_swiglu", il);
+                ggml_tensor * dn_rot   = ggml_mul_mat(ctx0, down, act_rot);
+                cur = ggml_odce8_rht_ext(ctx0, dn_rot, s_h_out, 1, 256);
+                cb(cur, "ffn_out", il);
+                return cur;
+            }
+        }
+    }
+
     ggml_tensor * tmp = up ? build_lora_mm(up, cur) : cur;
     cb(tmp, "ffn_up", il);
 

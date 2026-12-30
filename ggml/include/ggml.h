@@ -2594,6 +2594,14 @@ extern "C" {
             int                   block_size,
             int                   act_type);
 
+    GGML_API struct ggml_tensor * ggml_odce8_rht_act_rht_split(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate_rot,
+            struct ggml_tensor  * up_rot,
+            struct ggml_tensor  * signs_i8,
+            int                   block_size,
+            int                   act_type);
+
     GGML_API struct ggml_tensor * ggml_odce8_moe_gate_up(
             struct ggml_context * ctx,
             struct ggml_tensor  * gate_3b,

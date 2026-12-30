@@ -12097,6 +12097,7 @@ void ggml_compute_forward_odce8_rht(const ggml_compute_params * params, ggml_ten
 void ggml_compute_forward_odce8_rht_swiglu_rht(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * gu_rot = dst->src[0];
     const ggml_tensor * signs_t = dst->src[1];
+    const ggml_tensor * up_rot = dst->src[2];
     const int act_type = ggml_get_op_params_i32(dst, 0);
     const int blk      = ggml_get_op_params_i32(dst, 1);
     const int I = (int) gu_rot->ne[0];
@@ -12104,7 +12105,7 @@ void ggml_compute_forward_odce8_rht_swiglu_rht(const ggml_compute_params * param
     const int64_t T = gu_rot->ne[2];
     const int64_t KT = K * T;
     const float * g_base = (const float *) gu_rot->data;
-    const float * u_base = g_base + KT * I;
+    const float * u_base = up_rot ? (const float *) up_rot->data : (g_base + KT * I);
     float * out = (float *) dst->data;
     const int8_t * signs = (const int8_t *) signs_t->data;
     std::vector<float> g(I), u(I), a(I);
