@@ -5439,7 +5439,8 @@ static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1
 static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 
-    if (ggml_sycl_is_odce8_type(src0->type)) {
+    if (ggml_sycl_is_odce8_type(src0->type) && src1->type == GGML_TYPE_F32 &&
+        src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float)) {
         ggml_sycl_op_odce8_mul_mat(ctx, src0, src1, dst);
         return;
     }
@@ -6727,9 +6728,9 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             }
             if (ggml_sycl_is_odce8_type(dst->src[0]->type)) {
                 ggml_sycl_op_odce8_mul_mat_id(ctx, dst);
-                break;
+            } else {
+                ggml_sycl_mul_mat_id(ctx, dst);
             }
-            ggml_sycl_mul_mat_id(ctx, dst);
             if (ggml_get_src_scale(dst, 0) != nullptr) {
                 ggml_sycl_op_mul_mat_scale(ctx, dst);
             }

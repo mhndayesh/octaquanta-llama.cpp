@@ -2909,6 +2909,7 @@ int ggml_metal_op_odce8_mul_mat(ggml_metal_op_t ctx, int idx) {
         /*.nb02    =*/ src0->nb[2],
         /*.nb11    =*/ src1->nb[1],
         /*.nb12    =*/ src1->nb[2],
+        /*.nb20    =*/ has_ids ? ids->nb[0] : 0,
         /*.nb21    =*/ has_ids ? ids->nb[1] : 0,
         /*.nbd1    =*/ op->nb[1],
         /*.nbd2    =*/ op->nb[2],
@@ -2971,7 +2972,7 @@ int ggml_metal_op_odce8_custom(ggml_metal_op_t ctx, int idx) {
         }
         case GGML_OP_ODCE8_RHT_SWIGLU_RHT: {
             const int32_t I = (int32_t) op->src[0]->ne[0];
-            const int32_t n_rows = (int32_t) (ggml_nelements(op) / I);
+            const int32_t n_rows = (int32_t) (op->src[0]->ne[1] * op->src[0]->ne[2]);
             const int32_t act_type = ggml_get_op_params_i32(op, 0);
             const int32_t blk = ggml_get_op_params_i32(op, 1);
             const bool has_up_rot = (op->src[2] != nullptr);

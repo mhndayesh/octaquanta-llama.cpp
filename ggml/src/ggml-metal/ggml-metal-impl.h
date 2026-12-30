@@ -1511,6 +1511,7 @@ typedef struct {
     uint64_t nb02;
     uint64_t nb11;
     uint64_t nb12;
+    uint64_t nb20;
     uint64_t nb21;
     uint64_t nbd1;
     uint64_t nbd2;

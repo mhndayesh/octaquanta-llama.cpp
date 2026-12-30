@@ -276,7 +276,14 @@ inline void odce8_mv_impl(
     if (row >= args.M) return;
     const int tok = int(tgpig.y);
     const int slot = int(tgpig.z);
-    const int exp_id = args.has_ids ? *(device const int*)((device const uchar*)ids + slot * 4 + tok * args.nb21) : 0;
+    const int exp_id = args.has_ids ? *(device const int*)((device const uchar*)ids + ulong(slot) * args.nb20 + ulong(tok) * args.nb21) : 0;
+    if (args.has_ids && (exp_id < 0 || exp_id >= args.n_exp)) {
+        if (lane == 0) {
+            const ulong d_off = ulong(tok) * args.nbd2 + ulong(slot) * args.nbd1 + ulong(row) * 4;
+            *(device float*)((device uchar*)dst + d_off) = 0.0f;
+        }
+        return;
+    }
     device const uchar* wrow = src0 + ulong(exp_id) * args.nb02 + ulong(row) * args.nb01;
     const ulong x_off = args.has_ids ? (ulong(tok) * args.nb12 + ulong(slot % args.ne11) * args.nb11)
                                      : (ulong(tok) * args.nb11);
@@ -476,7 +483,6 @@ kernel void kernel_odce8_rht_full_f32(
     threadgroup float sh[8192];
     const int dim = args.dim;
     const int row = int(tgpig.x);
-    const float inv_s = rsqrt(float(dim));
     const ulong base = ulong(row) * ulong(dim);
     for (int i = int(tid); i < dim; i += int(nt)) {
         const float v = x[base + i];
@@ -484,21 +490,43 @@ kernel void kernel_odce8_rht_full_f32(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if ((dim & (dim - 1)) == 0) {
+        const float inv_s = rsqrt(float(dim));
         odce8_fwht_tg(sh, dim, tid, nt);
+        for (int i = int(tid); i < dim; i += int(nt)) {
+            const float v = sh[i] * inv_s;
+            y[base + i] = args.inv ? (v * float(signs[i])) : v;
+        }
     } else {
         const int p2 = dim / 3;
-        for (int b = 0; b < 3; ++b) odce8_fwht_tg(sh + b * p2, p2, tid, nt);
-        for (int i = int(tid); i < p2; i += int(nt)) {
-            const float a = sh[i], b = sh[i + p2], c = sh[i + 2 * p2];
-            sh[i] = a + b + c;
-            sh[i + p2] = a - b;
-            sh[i + 2 * p2] = a + b - 2.0f * c;
+        const float inv_sqrt_p2 = rsqrt(float(p2));
+        const float c00 = 0.5773502691896258f;
+        const float c10 = 0.7071067811865475f;
+        const float c20 = 0.4082482904638630f;
+        const float c21 = -0.8164965809277260f;
+        if (args.inv) {
+            for (int j = int(tid); j < p2; j += int(nt)) {
+                const float y0 = sh[j], y1 = sh[p2 + j], y2 = sh[2 * p2 + j];
+                sh[j]          = c00 * y0 + c10 * y1 + c20 * y2;
+                sh[p2 + j]     = c00 * y0            + c21 * y2;
+                sh[2 * p2 + j] = c00 * y0 - c10 * y1 + c20 * y2;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for (int i = int(tid); i < dim; i += int(nt)) {
-        const float v = sh[i] * inv_s;
-        y[base + i] = args.inv ? (v * float(signs[i])) : v;
+        for (int b = 0; b < 3; ++b) odce8_fwht_tg(sh + b * p2, p2, tid, nt);
+        if (args.inv) {
+            for (int i = int(tid); i < dim; i += int(nt)) {
+                y[base + i] = sh[i] * inv_sqrt_p2 * float(signs[i]);
+            }
+        } else {
+            for (int j = int(tid); j < p2; j += int(nt)) {
+                const float v0 = sh[j] * inv_sqrt_p2;
+                const float v1 = sh[p2 + j] * inv_sqrt_p2;
+                const float v2 = sh[2 * p2 + j] * inv_sqrt_p2;
+                y[base + j]          = c00 * (v0 + v1 + v2);
+                y[base + p2 + j]     = c10 * (v0 - v2);
+                y[base + 2 * p2 + j] = c20 * (v0 + v2) + c21 * v1;
+            }
+        }
     }
 }
 
@@ -526,8 +554,9 @@ kernel void kernel_odce8_rht_swiglu_rht_f32(
     const int blk = (args.blk == 256) ? 256 : I;
     const int off = (args.blk == 256) ? (int(tgpig.x) * 256) : 0;
     const float inv_s = rsqrt(float(blk));
-    device const float* g_ptr = gu + ulong(row) * ulong(args.has_up_rot ? I : (2 * I)) + ulong(off);
-    device const float* u_ptr = args.has_up_rot ? (up_rot + ulong(row) * ulong(I) + ulong(off)) : (g_ptr + I);
+    device const float* g_ptr = gu + ulong(row) * ulong(I) + ulong(off);
+    device const float* u_ptr = args.has_up_rot ? (up_rot + ulong(row) * ulong(I) + ulong(off))
+                                                : (gu + ulong(args.n_rows + row) * ulong(I) + ulong(off));
     for (int i = int(tid); i < blk; i += int(nt)) {
         sh_g[i] = g_ptr[i];
         sh_u[i] = u_ptr[i];
@@ -562,11 +591,15 @@ kernel void kernel_odce8_moe_gate_up_f32(
     const int tok = int(tgpig.y);
     const int slot = int(tgpig.z);
     const int eid = ids[tok * args.top_k + slot];
+    if (eid < 0) {
+        if (lane == 0) out[(ulong(tok) * ulong(args.top_k) + ulong(slot)) * ulong(args.M) + ulong(row)] = 0.0f;
+        return;
+    }
     const bool is_cold = args.has_cold && eid >= args.n_hot;
     const int tid_v = is_cold ? args.type_cold : args.type_hot;
     const int loc_e = is_cold ? (eid - args.n_hot) : eid;
-    const int sbb = (tid_v == 47) ? 70 : (tid_v == 48) ? 86 : (tid_v == 49) ? 102 : (tid_v == 50) ? 134 : (tid_v == 44) ? 194 : 130;
-    const int qk = (tid_v >= 47) ? 256 : 512;
+    const int sbb = (tid_v == 47) ? 70 : (tid_v == 48) ? 86 : (tid_v == 49) ? 102 : (tid_v == 50) ? 134 : (tid_v == 44) ? 194 : (tid_v == 45) ? 130 : 50;
+    const int qk = (tid_v >= 47) ? 256 : (tid_v == 46) ? 128 : 512;
     const int nblk = args.K / qk;
     device const uchar* base = (is_cold ? wc : wh) + (ulong(loc_e) * ulong(args.M) + ulong(row)) * ulong(nblk) * ulong(sbb);
     device const float* xr = x + ulong(tok) * ulong(args.K);
@@ -574,7 +607,7 @@ kernel void kernel_odce8_moe_gate_up_f32(
     if (tid_v >= 47) {
         for (int b = 0; b < nblk; ++b) acc += odce8_dot_sb_tier2(base + b * sbb, int(lane), tid_v, xr + b * 256);
     } else {
-        for (int b = 0; b < nblk; ++b) acc += odce8_dot_blk_tier1(base + b * sbb, int(lane), tid_v, xr + b * 512);
+        for (int b = 0; b < nblk; ++b) acc += odce8_dot_blk_tier1(base + b * sbb, int(lane), tid_v, xr + b * qk);
     }
     const float sum = simd_sum(acc);
     if (lane == 0) out[(ulong(tok) * ulong(args.top_k) + ulong(slot)) * ulong(args.M) + ulong(row)] = sum;
@@ -597,12 +630,13 @@ kernel void kernel_odce8_moe_down_accum_f32(
     float total = 0.0f;
     for (int slot = 0; slot < args.top_k; ++slot) {
         const int eid = ids[tok * args.top_k + slot];
+        if (eid < 0) continue;
         const float w = wts[tok * args.top_k + slot];
         const bool is_cold = args.has_cold && eid >= args.n_hot;
         const int tid_v = is_cold ? args.type_cold : args.type_hot;
         const int loc_e = is_cold ? (eid - args.n_hot) : eid;
-        const int sbb = (tid_v == 47) ? 70 : (tid_v == 48) ? 86 : (tid_v == 49) ? 102 : (tid_v == 50) ? 134 : (tid_v == 44) ? 194 : 130;
-        const int qk = (tid_v >= 47) ? 256 : 512;
+        const int sbb = (tid_v == 47) ? 70 : (tid_v == 48) ? 86 : (tid_v == 49) ? 102 : (tid_v == 50) ? 134 : (tid_v == 44) ? 194 : (tid_v == 45) ? 130 : 50;
+        const int qk = (tid_v >= 47) ? 256 : (tid_v == 46) ? 128 : 512;
         const int nblk = args.K / qk;
         device const uchar* base = (is_cold ? wc : wh) + (ulong(loc_e) * ulong(args.M) + ulong(row)) * ulong(nblk) * ulong(sbb);
         device const float* xr = x + (ulong(tok) * ulong(args.top_k) + ulong(slot)) * ulong(args.K);
@@ -610,7 +644,7 @@ kernel void kernel_odce8_moe_down_accum_f32(
         if (tid_v >= 47) {
             for (int b = 0; b < nblk; ++b) acc += odce8_dot_sb_tier2(base + b * sbb, int(lane), tid_v, xr + b * 256);
         } else {
-            for (int b = 0; b < nblk; ++b) acc += odce8_dot_blk_tier1(base + b * sbb, int(lane), tid_v, xr + b * 512);
+            for (int b = 0; b < nblk; ++b) acc += odce8_dot_blk_tier1(base + b * sbb, int(lane), tid_v, xr + b * qk);
         }
         total = fma(w, simd_sum(acc), total);
     }
@@ -663,15 +697,32 @@ kernel void kernel_odce8_rht_inv_add_hsvd_f32(
         uint3 tgpig [[threadgroup_position_in_grid]],
         uint tid [[thread_index_in_threadgroup]],
         uint nt [[threads_per_threadgroup]]) {
-    threadgroup float sh[4096];
+    threadgroup float sh[8192];
     const int blk = (args.blk == 256) ? 256 : args.M;
     const int off = (args.blk == 256) ? (int(tgpig.x) * 256) : 0;
     const int tok = int(tgpig.y);
-    const float inv_s = rsqrt(float(blk));
     device const float* yr = y_rot + ulong(tok) * ulong(args.M) + ulong(off);
     for (int i = int(tid); i < blk; i += int(nt)) sh[i] = yr[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    odce8_fwht_tg(sh, blk, tid, nt);
+    float inv_s = rsqrt(float(blk));
+    if ((blk & (blk - 1)) == 0) {
+        odce8_fwht_tg(sh, blk, tid, nt);
+    } else {
+        const int p2 = blk / 3;
+        inv_s = rsqrt(float(p2));
+        const float c00 = 0.5773502691896258f;
+        const float c10 = 0.7071067811865475f;
+        const float c20 = 0.4082482904638630f;
+        const float c21 = -0.8164965809277260f;
+        for (int j = int(tid); j < p2; j += int(nt)) {
+            const float y0 = sh[j], y1 = sh[p2 + j], y2 = sh[2 * p2 + j];
+            sh[j]          = c00 * y0 + c10 * y1 + c20 * y2;
+            sh[p2 + j]     = c00 * y0            + c21 * y2;
+            sh[2 * p2 + j] = c00 * y0 - c10 * y1 + c20 * y2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int b = 0; b < 3; ++b) odce8_fwht_tg(sh + b * p2, p2, tid, nt);
+    }
     device const float* xr = x + ulong(tok) * ulong(args.K);
     device float* o = out + ulong(tok) * ulong(args.M) + ulong(off);
     for (int i = int(tid); i < blk; i += int(nt)) {

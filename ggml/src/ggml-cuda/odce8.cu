@@ -121,6 +121,16 @@ static inline bool odce8_has_amd_wmma_dev(const ggml_backend_cuda_context & ctx)
     return !odce8_force_dp4a_tiled() && (odce8_is_rdna4_dev(ctx) || odce8_is_rdna3_dev(ctx));
 }
 
+#if !defined(GGML_USE_HIP)
+static __global__ void k_odce8_cuda_imma_compiled_probe(int * out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    if (threadIdx.x == 0 && blockIdx.x == 0) *out = 1;
+#else
+    if (threadIdx.x == 0 && blockIdx.x == 0) *out = 0;
+#endif
+}
+#endif
+
 static inline bool odce8_has_cuda_imma_dev(const ggml_backend_cuda_context & ctx) {
 #if !defined(GGML_USE_HIP)
     if (odce8_force_dp4a_tiled()) return false;
@@ -129,8 +139,32 @@ static inline bool odce8_has_cuda_imma_dev(const ggml_backend_cuda_context & ctx
         return !(env != nullptr && env[0] == '0');
     }();
     if (!env_on) return false;
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    return cc >= GGML_CUDA_CC_TURING;
+    const int dev = ctx.device;
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return false;
+    const int cc = ggml_cuda_info().devices[dev].cc;
+    if (cc < GGML_CUDA_CC_TURING) return false;
+    static std::atomic<int> probe_ok[GGML_CUDA_MAX_DEVICES]{};
+    int st = probe_ok[dev].load(std::memory_order_acquire);
+    if (st == 0) {
+        int * d_flag = nullptr;
+        int h_flag = 0;
+        if (cudaMalloc(&d_flag, sizeof(int)) == cudaSuccess) {
+            k_odce8_cuda_imma_compiled_probe<<<1, 1, 0, ctx.stream()>>>(d_flag);
+            if (cudaMemcpyAsync(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost, ctx.stream()) == cudaSuccess &&
+                cudaStreamSynchronize(ctx.stream()) == cudaSuccess) {
+                st = (h_flag == 1) ? 1 : -1;
+            } else {
+                (void) cudaGetLastError();
+                st = -1;
+            }
+            (void) cudaFree(d_flag);
+        } else {
+            (void) cudaGetLastError();
+            st = -1;
+        }
+        probe_ok[dev].store(st, std::memory_order_release);
+    }
+    return st == 1;
 #else
     GGML_UNUSED(ctx);
     return false;
@@ -5119,7 +5153,7 @@ static __global__ void __launch_bounds__((BM / (16 * WM_TILES)) * (BN / (8 * WN_
     const int lane = tid & 31;
     const int g_l  = lane >> 3;
     const int in_g = (lane & 7) * 8;
-    odce8_t2_fill_lut<TYPE, UseLdsPairLut>(s_lut, e8p12_tab, tid, kBS);
+    odce8_t2_fill_codec_lut<TYPE, UseLdsPairLut>(s_lut, e8p12_tab, tid, kBS);
 
     const int wm = warp / kWarpsN;
     const int wn = warp % kWarpsN;
@@ -5148,7 +5182,7 @@ static __global__ void __launch_bounds__((BM / (16 * WM_TILES)) * (BN / (8 * WN_
                 const uint8_t * blk = w + (size_t) gr * row_bytes + (size_t) sb * kSbB;
                 float eff;
                 uint32_t w0, w1;
-                odce8_t2_load_sb_unpack8<TYPE, UseLdsPairLut>(blk, lane, s_lut, eff, w0, w1);
+                odce8_t2_load_sb_and_decode<TYPE, UseLdsPairLut>(blk, lane, s_lut, eff, w0, w1);
                 *reinterpret_cast<uint2 *>(s_w + ((g_l * BM + r) * 72) + in_g) = make_uint2(w0, w1);
                 if ((lane & 7) == 0) s_eff[g_l * BM + r] = eff;
             } else {
@@ -5258,13 +5292,18 @@ static void odce8_t2_launch_cuda_imma_cfg(
     constexpr size_t kLut = odce8_t2_lut_bytes<TYPE, UseLdsPairLut>();
     constexpr size_t kSmem = (4 * BM * 72) + (BN * 72) + (4 * BM + BN) * sizeof(float) + kLut;
     static_assert(kSmem <= 65536, "SMEM exceeds 64 KiB limit");
-    static std::atomic<bool> attr_set{false};
+    static std::atomic<bool> attr_set[GGML_CUDA_MAX_DEVICES]{};
     if constexpr (kSmem > 48 * 1024) {
-        if (!attr_set.load(std::memory_order_relaxed)) {
-            (void) cudaFuncSetAttribute(
-                reinterpret_cast<const void *>(k_odce8_t2_mul_mat_cuda_imma_tiled<TYPE, BM, BN, WM_TILES, WN_TILES, UseLdsPairLut>),
-                cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmem);
-            attr_set.store(true, std::memory_order_relaxed);
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+            if (!attr_set[dev].load(std::memory_order_relaxed)) {
+                const cudaError_t ae = cudaFuncSetAttribute(
+                    reinterpret_cast<const void *>(k_odce8_t2_mul_mat_cuda_imma_tiled<TYPE, BM, BN, WM_TILES, WN_TILES, UseLdsPairLut>),
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmem);
+                if (ae == cudaSuccess) {
+                    attr_set[dev].store(true, std::memory_order_relaxed);
+                }
+            }
         }
     }
     dim3 grid((M + BM - 1) / BM, (T + BN - 1) / BN, 1);

@@ -276,8 +276,8 @@ static inline float odce8_act_fn(float g, float u, int act_type) {
 static inline void odce8_launch_mm_common(
         queue_ptr q,
         const uint8_t * src0, const float * src1, const int32_t * ids, float * dst,
-        int type_id, int K, int M, int T, int n_used, int ne11, bool has_ids,
-        size_t nb01, size_t nb02, size_t nb11, size_t nb12, size_t nb21,
+        int type_id, int K, int M, int T, int n_used, int n_exp, int ne11, bool has_ids,
+        size_t nb01, size_t nb02, size_t nb11, size_t nb12, size_t nb20, size_t nb21,
         size_t nbd1, size_t nbd2) {
     const bool use_tiled = !has_ids && T > 8 && (K % 256 == 0) && (type_id >= 47 && type_id <= 50);
     if (use_tiled) {
@@ -357,7 +357,14 @@ static inline void odce8_launch_mm_common(
             if (row >= M) return;
             const int tok = static_cast<int>(item.get_group(1));
             const int slot = static_cast<int>(item.get_group(0));
-            const int exp_id = has_ids ? *reinterpret_cast<const int32_t *>(reinterpret_cast<const uint8_t *>(ids) + slot * 4 + tok * nb21) : 0;
+            const int exp_id = has_ids ? *reinterpret_cast<const int32_t *>(reinterpret_cast<const uint8_t *>(ids) + size_t(slot) * nb20 + size_t(tok) * nb21) : 0;
+            if (has_ids && (exp_id < 0 || exp_id >= n_exp)) {
+                if (lane == 0) {
+                    const size_t d_off = size_t(tok) * nbd2 + size_t(slot) * nbd1 + size_t(row) * 4;
+                    *reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(dst) + d_off) = 0.0f;
+                }
+                return;
+            }
             const uint8_t * wrow = src0 + size_t(exp_id) * nb02 + size_t(row) * nb01;
             const size_t x_off = has_ids ? (size_t(tok) * nb12 + size_t(slot % ne11) * nb11) : (size_t(tok) * nb11);
             const float * x = reinterpret_cast<const float *>(reinterpret_cast<const uint8_t *>(src1) + x_off);
@@ -411,8 +418,15 @@ bool ggml_sycl_odce8_supports_op(const ggml_tensor * op) {
         case GGML_OP_ODCE8_MOE_DOWN_ACCUM:
             return op->type == GGML_TYPE_F32 && ggml_sycl_is_odce8_type(op->src[0]->type);
         case GGML_OP_ODCE8_MOE_ROUTER:
-        case GGML_OP_ODCE8_RHT_INV_ADD_HSVD:
-            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_ODCE8_RHT_INV_ADD_HSVD: {
+            const int64_t M = op->src[0]->ne[0];
+            const int32_t blk = ggml_get_op_params_i32(op, 0);
+            if (op->type != GGML_TYPE_F32 || op->src[0]->type != GGML_TYPE_F32) return false;
+            if (blk == 256) return M > 0 && (M % 256) == 0;
+            const int64_t p2 = M > 0 ? (M & -M) : 0;
+            const int64_t m  = p2 > 0 ? (M / p2) : 0;
+            return M > 0 && (m == 1 || m == 3) && M <= 8192;
+        }
         default:
             return false;
     }
@@ -420,11 +434,23 @@ bool ggml_sycl_odce8_supports_op(const ggml_tensor * op) {
 
 void ggml_sycl_op_odce8_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
                                 const ggml_tensor * src1, ggml_tensor * dst) {
-    odce8_launch_mm_common(
-        ctx.stream(), static_cast<const uint8_t *>(src0->data), static_cast<const float *>(src1->data),
-        nullptr, static_cast<float *>(dst->data), static_cast<int>(src0->type),
-        static_cast<int>(src0->ne[0]), static_cast<int>(src0->ne[1]), static_cast<int>(src1->ne[1]),
-        1, 1, false, src0->nb[1], src0->nb[2], src1->nb[1], src1->nb[2], 0, dst->nb[1], dst->nb[2]);
+    const int64_t ne02 = src0->ne[2], ne03 = src0->ne[3];
+    const int64_t ne12 = src1->ne[2], ne13 = src1->ne[3];
+    const int64_t r2 = ne12 / ne02;
+    const int64_t r3 = ne13 / ne03;
+    for (int64_t i3 = 0; i3 < ne13; ++i3) {
+        for (int64_t i2 = 0; i2 < ne12; ++i2) {
+            const int64_t i20 = i2 / r2;
+            const int64_t i30 = i3 / r3;
+            const uint8_t * s0 = static_cast<const uint8_t *>(src0->data) + size_t(i20) * src0->nb[2] + size_t(i30) * src0->nb[3];
+            const float * s1 = reinterpret_cast<const float *>(static_cast<const uint8_t *>(src1->data) + size_t(i2) * src1->nb[2] + size_t(i3) * src1->nb[3]);
+            float * d = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + size_t(i2) * dst->nb[2] + size_t(i3) * dst->nb[3]);
+            odce8_launch_mm_common(
+                ctx.stream(), s0, s1, nullptr, d, static_cast<int>(src0->type),
+                static_cast<int>(src0->ne[0]), static_cast<int>(src0->ne[1]), static_cast<int>(src1->ne[1]),
+                1, 1, 1, false, src0->nb[1], src0->nb[2], src1->nb[1], src1->nb[2], 0, 0, dst->nb[1], dst->nb[2]);
+        }
+    }
 }
 
 void ggml_sycl_op_odce8_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -435,8 +461,8 @@ void ggml_sycl_op_odce8_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor 
         ctx.stream(), static_cast<const uint8_t *>(src0->data), static_cast<const float *>(src1->data),
         static_cast<const int32_t *>(ids->data), static_cast<float *>(dst->data), static_cast<int>(src0->type),
         static_cast<int>(src0->ne[0]), static_cast<int>(src0->ne[1]), static_cast<int>(ids->ne[1]),
-        static_cast<int>(ids->ne[0]), static_cast<int>(src1->ne[1]), true, src0->nb[1], src0->nb[2], src1->nb[1], src1->nb[2],
-        ids->nb[1], dst->nb[1], dst->nb[2]);
+        static_cast<int>(ids->ne[0]), static_cast<int>(src0->ne[2]), static_cast<int>(src1->ne[1]), true,
+        src0->nb[1], src0->nb[2], src1->nb[1], src1->nb[2], ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2]);
 }
 
 void ggml_sycl_op_odce8_rht(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -476,6 +502,20 @@ void ggml_sycl_op_odce8_rht(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
                     }
                 } else {
                     const int p2 = sz / 3;
+                    const float inv_p2 = 1.0f / std::sqrt(float(p2));
+                    const float c00 = 0.5773502691896258f;
+                    const float c10 = 0.7071067811865475f;
+                    const float c20 = 0.4082482904638630f;
+                    const float c21 = -0.8164965809277260f;
+                    if (inv) {
+                        for (int i = tid; i < p2; i += 256) {
+                            const float y0 = sh[i], y1 = sh[i + p2], y2 = sh[i + 2 * p2];
+                            sh[i]          = c00 * y0 + c10 * y1 + c20 * y2;
+                            sh[i + p2]     = c00 * y0            + c21 * y2;
+                            sh[i + 2 * p2] = c00 * y0 - c10 * y1 + c20 * y2;
+                        }
+                        item.barrier(sycl::access::fence_space::local_space);
+                    }
                     for (int b = 0; b < 3; ++b) {
                         for (int step = 1; step < p2; step <<= 1) {
                             for (int k = tid; k < (p2 >> 1); k += 256) {
@@ -487,11 +527,21 @@ void ggml_sycl_op_odce8_rht(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
                             item.barrier(sycl::access::fence_space::local_space);
                         }
                     }
-                    for (int i = tid; i < p2; i += 256) {
-                        const float a = sh[i], b = sh[i + p2], c = sh[i + 2 * p2];
-                        sh[i] = a + b + c; sh[i + p2] = a - b; sh[i + 2 * p2] = a + b - 2.0f * c;
+                    if (inv) {
+                        for (int i = tid; i < sz; i += 256) {
+                            y[base + i] = sh[i] * inv_p2 * float(signs[off + i]);
+                        }
+                    } else {
+                        for (int i = tid; i < p2; i += 256) {
+                            const float v0 = sh[i] * inv_p2;
+                            const float v1 = sh[i + p2] * inv_p2;
+                            const float v2 = sh[i + 2 * p2] * inv_p2;
+                            y[base + i]          = c00 * (v0 + v1 + v2);
+                            y[base + i + p2]     = c10 * (v0 - v2);
+                            y[base + i + 2 * p2] = c20 * (v0 + v2) + c21 * v1;
+                        }
                     }
-                    item.barrier(sycl::access::fence_space::local_space);
+                    return;
                 }
                 for (int i = tid; i < sz; i += 256) {
                     const float v = sh[i] * inv_s;
@@ -507,7 +557,7 @@ void ggml_sycl_op_odce8_rht_swiglu_rht(ggml_backend_sycl_context & ctx, ggml_ten
     const float * up_rot = dst->src[2] ? static_cast<const float *>(dst->src[2]->data) : nullptr;
     float * out = static_cast<float *>(dst->data);
     const int I = static_cast<int>(dst->src[0]->ne[0]);
-    const int n_rows = static_cast<int>(ggml_nelements(dst) / I);
+    const int n_rows = static_cast<int>(dst->src[0]->ne[1] * dst->src[0]->ne[2]);
     const int act_type = ggml_get_op_params_i32(dst, 0);
     const int blk = ggml_get_op_params_i32(dst, 1);
     const int sz = (blk == 256) ? 256 : I;
@@ -523,8 +573,9 @@ void ggml_sycl_op_odce8_rht_swiglu_rht(ggml_backend_sycl_context & ctx, ggml_ten
                 const int row = static_cast<int>(item.get_group(0));
                 const int off = (blk == 256) ? (static_cast<int>(item.get_group(1)) * 256) : 0;
                 const int tid = static_cast<int>(item.get_local_id(1));
-                const float * gp = gu + size_t(row) * (has_up ? I : (2 * I)) + size_t(off);
-                const float * up = has_up ? (up_rot + size_t(row) * I + size_t(off)) : (gp + I);
+                const float * gp = gu + size_t(row) * I + size_t(off);
+                const float * up = has_up ? (up_rot + size_t(row) * I + size_t(off))
+                                          : (gu + size_t(n_rows + row) * I + size_t(off));
                 for (int i = tid; i < sz; i += 256) { sh_g[i] = gp[i]; sh_u[i] = up[i]; }
                 item.barrier(sycl::access::fence_space::local_space);
                 for (int step = 1; step < sz; step <<= 1) {
@@ -579,17 +630,21 @@ void ggml_sycl_op_odce8_moe_gate_up(ggml_backend_sycl_context & ctx, ggml_tensor
             const int tok = static_cast<int>(item.get_group(1));
             const int slot = static_cast<int>(item.get_group(0));
             const int eid = ids[tok * top_k + slot];
+            if (eid < 0) {
+                if (lane == 0) out[(size_t(tok) * top_k + slot) * M + row] = 0.0f;
+                return;
+            }
             const bool is_cold = has_cold && eid >= n_hot;
             const int tv = is_cold ? t_cold : t_hot;
             const int le = is_cold ? (eid - n_hot) : eid;
-            const int sbb = (tv == 47) ? 70 : (tv == 48) ? 86 : (tv == 49) ? 102 : (tv == 50) ? 134 : (tv == 44) ? 194 : 130;
-            const int qk = (tv >= 47) ? 256 : 512;
+            const int sbb = (tv == 47) ? 70 : (tv == 48) ? 86 : (tv == 49) ? 102 : (tv == 50) ? 134 : (tv == 44) ? 194 : (tv == 45) ? 130 : 50;
+            const int qk = (tv >= 47) ? 256 : (tv == 46) ? 128 : 512;
             const int nblk = K / qk;
             const uint8_t * base = (is_cold ? pc : ph) + (size_t(le) * M + row) * size_t(nblk) * sbb;
             const float * xr = x + size_t(tok) * K;
             float acc = 0.0f;
             if (tv >= 47) for (int b = 0; b < nblk; ++b) acc += odce8_dot_sb_t2(base + b * sbb, lane, tv, xr + b * 256);
-            else          for (int b = 0; b < nblk; ++b) acc += odce8_dot_blk_t1(base + b * sbb, lane, tv, xr + b * 512);
+            else          for (int b = 0; b < nblk; ++b) acc += odce8_dot_blk_t1(base + b * sbb, lane, tv, xr + b * qk);
             const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
             if (lane == 0) out[(size_t(tok) * top_k + slot) * M + row] = sum;
         });
@@ -621,18 +676,19 @@ void ggml_sycl_op_odce8_moe_down_accum(ggml_backend_sycl_context & ctx, ggml_ten
             float total = 0.0f;
             for (int slot = 0; slot < top_k; ++slot) {
                 const int eid = ids[tok * top_k + slot];
+                if (eid < 0) continue;
                 const float w = wts[tok * top_k + slot];
                 const bool is_cold = has_cold && eid >= n_hot;
                 const int tv = is_cold ? t_cold : t_hot;
                 const int le = is_cold ? (eid - n_hot) : eid;
-                const int sbb = (tv == 47) ? 70 : (tv == 48) ? 86 : (tv == 49) ? 102 : (tv == 50) ? 134 : (tv == 44) ? 194 : 130;
-                const int qk = (tv >= 47) ? 256 : 512;
+                const int sbb = (tv == 47) ? 70 : (tv == 48) ? 86 : (tv == 49) ? 102 : (tv == 50) ? 134 : (tv == 44) ? 194 : (tv == 45) ? 130 : 50;
+                const int qk = (tv >= 47) ? 256 : (tv == 46) ? 128 : 512;
                 const int nblk = K / qk;
                 const uint8_t * base = (is_cold ? pc : ph) + (size_t(le) * M + row) * size_t(nblk) * sbb;
                 const float * xr = x + (size_t(tok) * top_k + slot) * K;
                 float acc = 0.0f;
                 if (tv >= 47) for (int b = 0; b < nblk; ++b) acc += odce8_dot_sb_t2(base + b * sbb, lane, tv, xr + b * 256);
-                else          for (int b = 0; b < nblk; ++b) acc += odce8_dot_blk_t1(base + b * sbb, lane, tv, xr + b * 512);
+                else          for (int b = 0; b < nblk; ++b) acc += odce8_dot_blk_t1(base + b * sbb, lane, tv, xr + b * qk);
                 total = sycl::fma(w, sycl::reduce_over_group(sg, acc, sycl::plus<float>()), total);
             }
             if (lane == 0) out[size_t(tok) * M + row] = total;
@@ -698,18 +754,46 @@ void ggml_sycl_op_odce8_rht_inv_add_hsvd(ggml_backend_sycl_context & ctx, ggml_t
                 const int tid = static_cast<int>(item.get_local_id(1));
                 for (int i = tid; i < sz; i += 256) sh[i] = y_rot[size_t(tok) * M + off + i];
                 item.barrier(sycl::access::fence_space::local_space);
-                for (int step = 1; step < sz; step <<= 1) {
-                    for (int k = tid; k < (sz >> 1); k += 256) {
-                        const int i0 = ((k & ~(step - 1)) << 1) | (k & (step - 1));
-                        const int i1 = i0 + step;
-                        const float a = sh[i0], b = sh[i1]; sh[i0] = a + b; sh[i1] = a - b;
+                float eff_inv_s = inv_s;
+                if ((sz & (sz - 1)) == 0) {
+                    for (int step = 1; step < sz; step <<= 1) {
+                        for (int k = tid; k < (sz >> 1); k += 256) {
+                            const int i0 = ((k & ~(step - 1)) << 1) | (k & (step - 1));
+                            const int i1 = i0 + step;
+                            const float a = sh[i0], b = sh[i1]; sh[i0] = a + b; sh[i1] = a - b;
+                        }
+                        item.barrier(sycl::access::fence_space::local_space);
+                    }
+                } else {
+                    const int p2 = sz / 3;
+                    eff_inv_s = 1.0f / std::sqrt(float(p2));
+                    const float c00 = 0.5773502691896258f;
+                    const float c10 = 0.7071067811865475f;
+                    const float c20 = 0.4082482904638630f;
+                    const float c21 = -0.8164965809277260f;
+                    for (int i = tid; i < p2; i += 256) {
+                        const float y0 = sh[i], y1 = sh[i + p2], y2 = sh[i + 2 * p2];
+                        sh[i]          = c00 * y0 + c10 * y1 + c20 * y2;
+                        sh[i + p2]     = c00 * y0            + c21 * y2;
+                        sh[i + 2 * p2] = c00 * y0 - c10 * y1 + c20 * y2;
                     }
                     item.barrier(sycl::access::fence_space::local_space);
+                    for (int b = 0; b < 3; ++b) {
+                        for (int step = 1; step < p2; step <<= 1) {
+                            for (int k = tid; k < (p2 >> 1); k += 256) {
+                                const int i0 = b * p2 + (((k & ~(step - 1)) << 1) | (k & (step - 1)));
+                                const int i1 = i0 + step;
+                                const float a = sh[i0], c = sh[i1];
+                                sh[i0] = a + c; sh[i1] = a - c;
+                            }
+                            item.barrier(sycl::access::fence_space::local_space);
+                        }
+                    }
                 }
                 const float * xr = x + size_t(tok) * K;
                 for (int i = tid; i < sz; i += 256) {
                     const int row = off + i;
-                    float res = sh[i] * inv_s * float(signs[row]);
+                    float res = sh[i] * eff_inv_s * float(signs[row]);
                     for (int r = 0; r < R; ++r) {
                         float bx = 0.0f;
                         for (int k = 0; k < K; ++k) bx = sycl::fma(float(B[r * K + k]), xr[k], bx);

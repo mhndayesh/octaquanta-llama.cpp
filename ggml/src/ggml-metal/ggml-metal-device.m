@@ -1567,9 +1567,16 @@ static bool ggml_metal_supports_mul_mat_op(
     }
 
     if (ggml_metal_is_odce8_type(op->src[0]->type)) {
-        return op->src[1]->type == GGML_TYPE_F32 &&
-               op->type == GGML_TYPE_F32 &&
-               ggml_is_contiguous(op->src[0]);
+        if (op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+            op->src[1]->nb[0] != sizeof(float) || op->nb[0] != sizeof(float) ||
+            !ggml_is_contiguous(op->src[0])) {
+            return false;
+        }
+        if (op->op == GGML_OP_MUL_MAT) {
+            return op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
+                   op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1;
+        }
+        return true;
     }
 
     if (op->src[0]->type == GGML_TYPE_F8_E4M3) {
@@ -2049,7 +2056,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ODCE8_MOE_ROUTER:
             return has_simdgroup_reduction && op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_ODCE8_RHT_INV_ADD_HSVD:
-            return has_simdgroup_reduction && op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
+            {
+                const int64_t M = op->src[0]->ne[0];
+                const int32_t blk = ggml_get_op_params_i32(op, 0);
+                if (!has_simdgroup_reduction || op->type != GGML_TYPE_F32 || op->src[0]->type != GGML_TYPE_F32) return false;
+                if (blk == 256) return M > 0 && (M % 256) == 0;
+                const int64_t p2 = M > 0 ? (M & -M) : 0;
+                const int64_t m  = p2 > 0 ? (M / p2) : 0;
+                return M > 0 && (m == 1 || m == 3) && M <= 8192;
+            }
         case GGML_OP_DSV4_HC_COMB:
             return has_simdgroup_reduction &&
                 op->src[0]->type == GGML_TYPE_F32 &&

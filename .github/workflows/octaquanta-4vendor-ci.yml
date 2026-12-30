@@ -58,6 +58,7 @@ jobs:
   sycl:
     name: SYCL oneAPI 2026.1 (ODCE8 Intel Arc)
     runs-on: ubuntu-24.04
+    container: ubuntu:24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install Intel oneAPI DPC++ & tools
