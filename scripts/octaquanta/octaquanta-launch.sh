@@ -335,6 +335,9 @@ else
     ARGS+=(-ctk q8_0 -ctv q8_0)
     echo "[OctaQuanta Tip] 16 GB GPU with large variant: enabling -ctk/-ctv q8_0. For full speed on qtip30/ultra, use 2x GPU (-sm layer) or a Tier 2 13.1-13.5 GiB variant (mix/qtip25/e8p12)."
   fi
+  if [[ "$IS_MUSE15" -eq 1 ]] && [[ "$GPU_VRAM_GB" -gt 0 ]] && [[ "$GPU_VRAM_GB" -le 16 ]]; then
+    ARGS+=(-ub 512)
+  fi
   if [[ "$MODEL_LC" == *"qwen4"* ]] && [[ "$NO_MTP" -eq 0 ]]; then
     ARGS+=(--spec-type draft-mtp --spec-draft-n-max 2)
   fi

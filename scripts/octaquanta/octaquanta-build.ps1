@@ -66,8 +66,18 @@ if ($pyCmd) {
     $pyRoot = Split-Path -Parent (Split-Path -Parent $pyCmd.Source)
     $rocmCandidates += (Join-Path $pyRoot "Lib\site-packages\_rocm_sdk_devel")
 }
+if ($env:VIRTUAL_ENV) {
+    $rocmCandidates += (Join-Path $env:VIRTUAL_ENV "Lib\site-packages\_rocm_sdk_devel")
+}
+if ($env:USERPROFILE) {
+    $venvRoot = Join-Path $env:USERPROFILE ".venvs"
+    if (Test-Path $venvRoot) {
+        Get-ChildItem $venvRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $rocmCandidates += (Join-Path $_.FullName "Lib\site-packages\_rocm_sdk_devel")
+        }
+    }
+}
 $rocmCandidates += (Join-Path $RepoRoot "..\Strata\.rocm-win\Lib\site-packages\_rocm_sdk_devel")
-$rocmCandidates += (Join-Path $RepoRoot "..\..\ODC - OCTAQUANTA\Strata\.rocm-win\Lib\site-packages\_rocm_sdk_devel")
 foreach ($candidate in $rocmCandidates) {
     if ($candidate -and (Test-Path (Join-Path $candidate "lib\llvm\bin\clang++.exe"))) {
         $rocmRoot = (Resolve-Path $candidate).Path
@@ -331,8 +341,18 @@ if ($DryRun) {
 $cmdFile = Join-Path $env:TEMP ("octaquanta-build-{0}.cmd" -f $Backend)
 $pathExtra = ""
 if ($Backend -eq "rocm" -and $rocmRoot) {
-    $coreBin = Join-Path (Split-Path -Parent $rocmRoot) "_rocm_sdk_core\bin"
-    $pathExtra = "set `"PATH=$rocmRoot\bin;$rocmRoot\lib\llvm\bin;$coreBin;%PATH%`""
+    $sitePkg = Split-Path -Parent $rocmRoot
+    $extraDirs = New-Object System.Collections.Generic.List[string]
+    foreach ($d in @((Join-Path $rocmRoot "bin"), (Join-Path $rocmRoot "lib\llvm\bin"), (Join-Path $sitePkg "_rocm_sdk_core\bin"), (Join-Path $sitePkg "_rocm_sdk_libraries\bin"), (Join-Path $sitePkg "torch\lib"))) {
+        if ((Test-Path $d) -and -not $extraDirs.Contains($d)) { $extraDirs.Add($d) }
+    }
+    Get-ChildItem $sitePkg -Directory -Filter "_rocm_sdk_libraries_*" -ErrorAction SilentlyContinue | ForEach-Object {
+        $b = Join-Path $_.FullName "bin"
+        if ((Test-Path $b) -and -not $extraDirs.Contains($b)) { $extraDirs.Add($b) }
+    }
+    if ($extraDirs.Count -gt 0) {
+        $pathExtra = "set `"PATH=$($extraDirs -join ';');%PATH%`""
+    }
 }
 $cmakeArgStr = ($cmakeArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join " "
 $ninjaDir = Split-Path -Parent $ninja

@@ -1,6 +1,11 @@
 #include "odce8.cuh"
 #include "common-arch.cuh"
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <vector>
@@ -1999,9 +2004,18 @@ struct Odce8T2TuneCfg {
     int decode_pairlut = 0;
     int prefill_pairlut = 0;
     int wmma_mode = 0;        // 0=tiled, 1=legacy
-    int prefill_tile = 2;     // 0=32x128, 1=64x128, 2=128x128
+    int prefill_tile = 1;     // 0=32x128, 1=64x128 (2=128x128 disabled due to VGPR spilling)
     bool loaded = false;
 };
+
+static inline bool odce8_t2_valid_tune_cfg(const Odce8T2TuneCfg & c) {
+    return c.decode_mode >= 0 && c.decode_mode <= 4 &&
+           c.decode_blocks >= 32 && c.decode_blocks <= 16384 &&
+           (c.decode_pairlut == 0 || c.decode_pairlut == 1) &&
+           (c.prefill_pairlut == 0 || c.prefill_pairlut == 1) &&
+           (c.wmma_mode == 0 || c.wmma_mode == 1) &&
+           (c.prefill_tile == 0 || c.prefill_tile == 1);
+}
 
 static Odce8T2TuneCfg g_odce8_t2_tune[GGML_CUDA_MAX_DEVICES][4]; // idx = type - 47 (47..50)
 static std::mutex g_odce8_t2_tune_mtx;
@@ -2194,15 +2208,22 @@ static Odce8T2TuneCfg odce8_t2_get_tune(
         std::ifstream ifs(cpath);
         std::string line;
         bool ok_hdr = false;
+        bool ok_arch = false;
+        bool ok_cu = false;
+        bool ok_type = false;
         Odce8T2TuneCfg cfg = odce8_t2_default_tune(TYPE, cu_count);
         while (std::getline(ifs, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line == "schema=3") ok_hdr = true;
+            else if (line == ("gpu_arch=" + arch)) ok_arch = true;
+            else if (line == ("cu_count=" + std::to_string(cu_count))) ok_cu = true;
+            else if (line == ("type=" + std::to_string(TYPE))) ok_type = true;
             else if (std::sscanf(line.c_str(), "cfg=%d,%d,%d,%d,%d,%d",
                      &cfg.decode_mode, &cfg.decode_blocks, &cfg.decode_pairlut, &cfg.prefill_pairlut, &cfg.wmma_mode, &cfg.prefill_tile) == 6) {
-                cfg.loaded = true;
+                cfg.loaded = odce8_t2_valid_tune_cfg(cfg);
             }
         }
-        if (ok_hdr && cfg.loaded) {
+        if (ok_hdr && ok_arch && ok_cu && ok_type && cfg.loaded) {
             g_odce8_t2_tune[dev][idx] = cfg;
             GGML_LOG_INFO("[OctaQuanta AutoTune] Loaded cached profile v3 (t=%d, %s, %d CUs, dm=%d, tile=%d, pair=%d) from %s\n",
                           TYPE, arch.c_str(), cu_count, cfg.decode_mode, cfg.prefill_tile, cfg.prefill_pairlut, cpath.string().c_str());
@@ -2247,6 +2268,12 @@ static Odce8T2TuneCfg odce8_t2_get_tune(
     Odce8T2TuneCfg best = odce8_t2_default_tune(TYPE, cu_count);
     const int b4 = std::max(64, cu_count * 4);
     const int b8 = std::max(128, cu_count * 8);
+    // Warm up GPU clocks before timing micro-benchmarks
+    for (int wi = 0; wi < 8; ++wi) {
+        dim3 wgrid((tm + 3) / 4, 1, 1);
+        k_odce8_t2_mul_mat_vec_q8_nolut<TYPE, 1><<<wgrid, 128, 0, stream>>>(W, d_xq, d_xs, d_out, tm, K);
+    }
+    (void) cudaStreamSynchronize(stream);
     float best_dec = 1e9f;
     auto try_d = [&](int dm, int blk, int pl) {
         const float ms = odce8_t2_bench_dec<TYPE>(W, d_xq, d_xs, e12, d_out, tm, K, dm, blk, pl, stream);
@@ -2287,16 +2314,47 @@ static Odce8T2TuneCfg odce8_t2_get_tune(
     g_odce8_t2_tune[dev][idx] = best;
     try {
         std::filesystem::create_directories(cdir);
-        std::ofstream ofs(cpath);
-        if (ofs) {
-            ofs << "schema=3\n"
-                << "gpu_arch=" << arch << "\n"
-                << "cu_count=" << cu_count << "\n"
-                << "type=" << TYPE << "\n"
-                << "cfg=" << best.decode_mode << "," << best.decode_blocks << ","
-                << best.decode_pairlut << "," << best.prefill_pairlut << "," << best.wmma_mode << "," << best.prefill_tile << "\n";
-            GGML_LOG_INFO("[OctaQuanta AutoTune] Tuned & cached v3 (t=%d, %s, %d CUs, dm=%d, tile=%d, pair=%d) in %.0f ms -> %s\n",
-                          TYPE, arch.c_str(), cu_count, best.decode_mode, best.prefill_tile, best.prefill_pairlut, tune_ms, cpath.string().c_str());
+        static std::atomic<uint64_t> s_tmp_seq{0};
+#if defined(_WIN32)
+        const unsigned long pid = static_cast<unsigned long>(_getpid());
+#else
+        const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+        const unsigned long long seq = static_cast<unsigned long long>(s_tmp_seq.fetch_add(1, std::memory_order_relaxed));
+        const std::filesystem::path tmp_path = cpath.string() + ".tmp." + std::to_string(pid) + "." + std::to_string(seq) + "." + std::to_string(TYPE);
+        bool wrote = false;
+        {
+            std::ofstream ofs(tmp_path, std::ios::out | std::ios::trunc);
+            if (ofs) {
+                ofs << "schema=3\n"
+                    << "gpu_arch=" << arch << "\n"
+                    << "cu_count=" << cu_count << "\n"
+                    << "type=" << TYPE << "\n"
+                    << "cfg=" << best.decode_mode << "," << best.decode_blocks << ","
+                    << best.decode_pairlut << "," << best.prefill_pairlut << "," << best.wmma_mode << "," << best.prefill_tile << "\n";
+                ofs.flush();
+                wrote = ofs.good();
+            }
+        }
+        if (wrote) {
+            std::error_code rec;
+            std::filesystem::rename(tmp_path, cpath, rec);
+            if (rec) {
+                std::error_code rm_ec;
+                std::filesystem::remove(cpath, rm_ec);
+                rec.clear();
+                std::filesystem::rename(tmp_path, cpath, rec);
+            }
+            if (rec) {
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp_path, rm_ec);
+            } else {
+                GGML_LOG_INFO("[OctaQuanta AutoTune] Tuned & cached v3 (t=%d, %s, %d CUs, dm=%d, tile=%d, pair=%d) in %.0f ms -> %s\n",
+                              TYPE, arch.c_str(), cu_count, best.decode_mode, best.prefill_tile, best.prefill_pairlut, tune_ms, cpath.string().c_str());
+            }
+        } else {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
         }
     } catch (...) {
     }

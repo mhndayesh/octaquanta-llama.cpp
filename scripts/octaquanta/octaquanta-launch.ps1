@@ -319,6 +319,118 @@ function Get-OctaQuantaHardware {
     }
 }
 
+function Get-RocmRuntimeDirs([string]$ServerExe) {
+    $dirs = New-Object System.Collections.Generic.List[string]
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $addDir = {
+        param([string]$Candidate)
+        if ([string]::IsNullOrWhiteSpace($Candidate)) { return }
+        if (Test-Path $Candidate) {
+            try {
+                $full = (Resolve-Path $Candidate -ErrorAction Stop).Path
+                if ($seen.Add($full)) { $dirs.Add($full) }
+            } catch { }
+        }
+    }
+
+    $roots = New-Object System.Collections.Generic.List[string]
+    if ($ServerExe) {
+        $binDir = Split-Path -Parent $ServerExe
+        $buildDir = Split-Path -Parent $binDir
+        $cachePath = Join-Path $buildDir "CMakeCache.txt"
+        if (Test-Path $cachePath) {
+            try {
+                Get-Content $cachePath -ErrorAction Stop | ForEach-Object {
+                    if ($_ -match '^CMAKE_HIP_COMPILER_ROCM_ROOT:[^=]*=(.+)$') {
+                        $roots.Add($Matches[1].Trim())
+                    } elseif ($_ -match '^CMAKE_PREFIX_PATH:[^=]*=(.+)$') {
+                        foreach ($p in ($Matches[1].Trim() -split ';')) {
+                            if ($p) { $roots.Add($p.Trim()) }
+                        }
+                    }
+                }
+            } catch { }
+        }
+    }
+    $hasDllOnSearchPath = {
+        param([string]$DllName, [string[]]$ExtraDirs)
+        foreach ($d in $ExtraDirs) {
+            if ($d -and (Test-Path (Join-Path $d $DllName))) { return $true }
+        }
+        foreach ($d in ($env:PATH -split ';')) {
+            if ($d -and (Test-Path (Join-Path $d $DllName))) { return $true }
+        }
+        return $false
+    }
+
+    $binDir = if ($ServerExe) { Split-Path -Parent $ServerExe } else { "" }
+    $baseCheckDirs = @()
+    if ($binDir) { $baseCheckDirs += $binDir }
+    foreach ($r in $roots) {
+        $norm = $r -replace '/', '\'
+        & $addDir (Join-Path $norm "bin")
+        & $addDir (Join-Path $norm "lib\llvm\bin")
+        $parent = Split-Path -Parent $norm
+        if ($parent -and (Test-Path $parent)) {
+            & $addDir (Join-Path $parent "_rocm_sdk_core\bin")
+            & $addDir (Join-Path $parent "_rocm_sdk_core\lib\llvm\bin")
+            & $addDir (Join-Path $parent "_rocm_sdk_devel\bin")
+            & $addDir (Join-Path $parent "_rocm_sdk_libraries\bin")
+            & $addDir (Join-Path $parent "torch\lib")
+            Get-ChildItem $parent -Directory -Filter "_rocm_sdk_libraries_*" -ErrorAction SilentlyContinue | ForEach-Object {
+                & $addDir (Join-Path $_.FullName "bin")
+            }
+        }
+    }
+
+    $needFallback = (-not (& $hasDllOnSearchPath "amdhip64_7.dll" ($baseCheckDirs + $dirs.ToArray()))) -or
+                    (-not (& $hasDllOnSearchPath "hipblas.dll" ($baseCheckDirs + $dirs.ToArray())))
+    if ($needFallback) {
+        $fallbackRoots = New-Object System.Collections.Generic.List[string]
+        foreach ($envRoot in @($env:ROCM_PATH, $env:HIP_PATH)) {
+            if ($envRoot) { $fallbackRoots.Add($envRoot) }
+        }
+        $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+        if ($pyCmd) {
+            $pyDir = Split-Path -Parent $pyCmd.Source
+            $pyLeaf = Split-Path -Leaf $pyDir
+            $pyRoot = if ($pyLeaf -ieq "Scripts") { Split-Path -Parent $pyDir } else { $pyDir }
+            $fallbackRoots.Add((Join-Path $pyRoot "Lib\site-packages\_rocm_sdk_devel"))
+            $fallbackRoots.Add((Join-Path $pyRoot "Lib\site-packages\_rocm_sdk_core"))
+        }
+        if ($env:VIRTUAL_ENV) {
+            $fallbackRoots.Add((Join-Path $env:VIRTUAL_ENV "Lib\site-packages\_rocm_sdk_devel"))
+            $fallbackRoots.Add((Join-Path $env:VIRTUAL_ENV "Lib\site-packages\_rocm_sdk_core"))
+        }
+        if ($env:USERPROFILE) {
+            $venvRoot = Join-Path $env:USERPROFILE ".venvs"
+            if (Test-Path $venvRoot) {
+                Get-ChildItem $venvRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                    $fallbackRoots.Add((Join-Path $_.FullName "Lib\site-packages\_rocm_sdk_devel"))
+                    $fallbackRoots.Add((Join-Path $_.FullName "Lib\site-packages\_rocm_sdk_core"))
+                }
+            }
+        }
+        foreach ($r in $fallbackRoots) {
+            $norm = $r -replace '/', '\'
+            & $addDir (Join-Path $norm "bin")
+            & $addDir (Join-Path $norm "lib\llvm\bin")
+            $parent = Split-Path -Parent $norm
+            if ($parent -and (Test-Path $parent)) {
+                & $addDir (Join-Path $parent "_rocm_sdk_core\bin")
+                & $addDir (Join-Path $parent "_rocm_sdk_core\lib\llvm\bin")
+                & $addDir (Join-Path $parent "_rocm_sdk_devel\bin")
+                & $addDir (Join-Path $parent "_rocm_sdk_libraries\bin")
+                & $addDir (Join-Path $parent "torch\lib")
+                Get-ChildItem $parent -Directory -Filter "_rocm_sdk_libraries_*" -ErrorAction SilentlyContinue | ForEach-Object {
+                    & $addDir (Join-Path $_.FullName "bin")
+                }
+            }
+        }
+    }
+    return @($dirs.ToArray())
+}
+
 function Find-BackendServer([string]$Name) {
     $candidates = @()
     switch ($Name) {
@@ -724,6 +836,15 @@ if ($resolved.Backend -eq "cpu") {
     Write-Host ("[OctaQuanta] Auto-optimizations: HOT_CACHE={0}, TIERED_HEAD={1} (S-004), MTP_HEAD_Q4={2} (S-005), AUTOTUNE={3}. Override any with =0. Guide: docs/AGENT_SETUP.md" -f $envVars["ODCE8_HOT_CACHE_MB"], $envVars["ODCE8_TIERED_HEAD"], $envVars["ODCE8_MTP_HEAD_Q4"], $envVars["ODCE8_AUTOTUNE"]) -ForegroundColor Cyan
 }
 
+$binDir = Split-Path -Parent $resolved.Exe
+$extraPathDirs = New-Object System.Collections.Generic.List[string]
+$extraPathDirs.Add($binDir)
+if ($resolved.Backend -eq "rocm") {
+    foreach ($rd in (Get-RocmRuntimeDirs $resolved.Exe)) {
+        if (-not $extraPathDirs.Contains($rd)) { $extraPathDirs.Add($rd) }
+    }
+}
+
 Write-Host ""
 Write-Host ("Model : {0}" -f $modelPath)
 if ($envVars.Count -gt 0) {
@@ -731,15 +852,17 @@ if ($envVars.Count -gt 0) {
     Write-Host ("Env   : {0}" -f $envSummary)
 }
 Write-Host ("Args  : {0}" -f ($serverArgs -join " "))
+if ($resolved.Backend -eq "rocm" -and $extraPathDirs.Count -gt 1) {
+    Write-Host ("PATH+ : {0}" -f (($extraPathDirs | Select-Object -Skip 1) -join ";"))
+}
 
 if ($DryRun) {
     Write-Host "[DryRun] Skipping server launch." -ForegroundColor Yellow
     exit 0
 }
 
-# Prepend binary directory to PATH so sibling DLLs resolve cleanly
-$binDir = Split-Path -Parent $resolved.Exe
-$env:PATH = "$binDir;$env:PATH"
+# Prepend binary directory and discovered runtime DLL directories to PATH
+$env:PATH = (($extraPathDirs.ToArray()) -join ";") + ";$env:PATH"
 foreach ($kv in $envVars.GetEnumerator()) {
     Set-Item -Path "Env:\$($kv.Key)" -Value $kv.Value
 }
