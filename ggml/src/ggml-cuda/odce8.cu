@@ -1142,42 +1142,63 @@ static __device__ __forceinline__ void odce8_fill_e8p12_tab(uint32_t * s_tab, co
     __syncthreads();
 }
 
+static __device__ __forceinline__ void odce8_qtip_extract_e5_32(
+        const uint8_t * pl, int lane, uint32_t e[6]) {
+    uint32_t win;
+    if (lane == 0) {
+        const uint32_t u = odce8_ld16_dev(pl) | (odce8_ld16_dev(pl + 2) << 16);
+        win = (u & 0xFFFFFu) << 10;
+    } else {
+        const int bit0 = lane * 20 - 10, h0 = bit0 >> 4, sh = bit0 & 15;
+        const uint32_t w_lo = odce8_ld16_dev(pl + h0 * 2) | (odce8_ld16_dev(pl + h0 * 2 + 2) << 16);
+        win = (sh <= 2) ? ((w_lo >> sh) & 0x3FFFFFFFu)
+                        : (((w_lo >> sh) | (odce8_ld16_dev(pl + h0 * 2 + 4) << (32 - sh))) & 0x3FFFFFFFu);
+    }
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) e[i] = (win >> (5 * i)) & 0x1Fu;
+}
+
+static __device__ __forceinline__ void odce8_qtip_extract_e6_32(
+        const uint8_t * pl, int lane, uint32_t e[6]) {
+    uint32_t lo32, hi32;
+    if (lane == 0) {
+        const uint32_t u = odce8_ld16_dev(pl) | (odce8_ld16_dev(pl + 2) << 16);
+        lo32 = (u & 0xFFFFFFu) << 12;
+        hi32 = (u & 0xFFFFFFu) >> 20;
+    } else {
+        const int bit0 = lane * 24 - 12, h0 = bit0 >> 4, sh = bit0 & 15;
+        const uint32_t w0 = odce8_ld16_dev(pl + h0 * 2) | (odce8_ld16_dev(pl + h0 * 2 + 2) << 16);
+        const uint32_t w1 = odce8_ld16_dev(pl + h0 * 2 + 4);
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        lo32 = __funnelshift_r(w0, w1, sh);
+#else
+        lo32 = sh ? ((w0 >> sh) | (w1 << (32 - sh))) : w0;
+#endif
+        hi32 = w1 >> sh;
+    }
+    e[0] = lo32 & 63u;
+    e[1] = (lo32 >> 6) & 63u;
+    e[2] = (lo32 >> 12) & 63u;
+    e[3] = (lo32 >> 18) & 63u;
+    e[4] = (lo32 >> 24) & 63u;
+    e[5] = ((lo32 >> 30) | (hi32 << 2)) & 63u;
+}
+
 template <int K>
 static __device__ __forceinline__ void odce8_qtip_decode_lane_i8(
         const uint8_t * pl, int lane, const int8_t * lut, uint32_t & w0, uint32_t & w1) {
     uint32_t e[6];
     if constexpr (K == 5) {
-        uint32_t win;
-        if (lane == 0) {
-            const uint32_t u = odce8_ld16_dev(pl) | (odce8_ld16_dev(pl + 2) << 16);
-            win = (u & 0xFFFFFu) << 10;
-        } else {
-            const int bit0 = lane * 20 - 10, h0 = bit0 >> 4, sh = bit0 & 15;
-            const uint32_t w_lo = odce8_ld16_dev(pl + h0 * 2) | (odce8_ld16_dev(pl + h0 * 2 + 2) << 16);
-            win = (sh <= 2) ? ((w_lo >> sh) & 0x3FFFFFFFu)
-                            : (((w_lo >> sh) | (odce8_ld16_dev(pl + h0 * 2 + 4) << (32 - sh))) & 0x3FFFFFFFu);
-        }
-        #pragma unroll
-        for (int i = 0; i < 6; ++i) e[i] = (win >> (5 * i)) & 0x1Fu;
+        odce8_qtip_extract_e5_32(pl, lane, e);
     } else {
-        uint64_t win64;
-        if (lane == 0) {
-            const uint32_t u = odce8_ld16_dev(pl) | (odce8_ld16_dev(pl + 2) << 16);
-            win64 = (uint64_t) (u & 0xFFFFFFu) << 12;
-        } else {
-            const int bit0 = lane * 24 - 12, h0 = bit0 >> 4, sh = bit0 & 15;
-            const uint64_t raw = (uint64_t) odce8_ld16_dev(pl + h0 * 2)
-                               | ((uint64_t) odce8_ld16_dev(pl + h0 * 2 + 2) << 16)
-                               | ((uint64_t) odce8_ld16_dev(pl + h0 * 2 + 4) << 32);
-            win64 = raw >> sh;
-        }
-        #pragma unroll
-        for (int i = 0; i < 6; ++i) e[i] = (uint32_t) ((win64 >> (6 * i)) & 0x3Full);
+        odce8_qtip_extract_e6_32(pl, lane, e);
     }
     uint32_t lo = 0u, hi = 0u;
     #pragma unroll
     for (int s = 0; s < 4; ++s) {
-        const uint32_t u = ((((e[s] << K) | e[s + 1]) & 0xFFu) << K) | e[s + 2];
+        const uint32_t u = (K == 6)
+            ? (((e[s] & 3u) << 12) | (e[s + 1] << 6) | e[s + 2])
+            : (((((e[s] << K) | e[s + 1]) & 0xFFu) << K) | e[s + 2]);
         const uint32_t h = odce8_qtip_hash_dev(u);
         const uint32_t b0 = (uint32_t) (uint8_t) lut[h & 0xFFu];
         const uint32_t b1 = (uint32_t) (uint8_t) lut[(h >> 8) & 0xFFu];
@@ -1836,20 +1857,30 @@ static __device__ __forceinline__ void odce8_t2_load_sb_and_decode(
         odce8_e8p12_decode_fast(v, c_odce8_e8p12_tab_x2, w0, w1);
     } else if constexpr (TYPE == 48) {
         if constexpr (UseLdsPairLut) {
-            const uint16_t * blk16 = reinterpret_cast<const uint16_t *>(blk);
-            const uint32_t u0 = (uint32_t) blk16[lane];
-            const uint32_t u1 = (lane < 11) ? (uint32_t) blk16[32 + lane] : 0u;
-            odce8_qtip_unpack_win_lds<5>(u0, u1, lane, static_cast<const uint16_t *>(s_lut), nullptr, true, w0, w1);
+            const uint16_t * s_pair = static_cast<const uint16_t *>(s_lut);
+            uint32_t e[6];
+            odce8_qtip_extract_e5_32(blk + 6, lane, e);
+            const uint32_t u0 = ((((e[0] << 5) | e[1]) & 0xFFu) << 5) | e[2];
+            const uint32_t u1 = ((((e[1] << 5) | e[2]) & 0xFFu) << 5) | e[3];
+            const uint32_t u2 = ((((e[2] << 5) | e[3]) & 0xFFu) << 5) | e[4];
+            const uint32_t u3 = ((((e[3] << 5) | e[4]) & 0xFFu) << 5) | e[5];
+            w0 = (uint32_t) s_pair[u0] | ((uint32_t) s_pair[u1] << 16);
+            w1 = (uint32_t) s_pair[u2] | ((uint32_t) s_pair[u3] << 16);
         } else {
             // 256B constant scalar LUT: 0 B LDS, 0 L0 thrash (vs 16KB/32KB global pair-LUT)
             odce8_qtip_decode_lane_i8<5>(blk + 6, lane, c_odce8_qtip_lut, w0, w1);
         }
     } else if constexpr (TYPE == 49) {
         if constexpr (UseLdsPairLut) {
-            const uint16_t * blk16 = reinterpret_cast<const uint16_t *>(blk);
-            const uint32_t u0 = (uint32_t) blk16[lane];
-            const uint32_t u1 = (lane < 19) ? (uint32_t) blk16[32 + lane] : 0u;
-            odce8_qtip_unpack_win_lds<6>(u0, u1, lane, static_cast<const uint16_t *>(s_lut), nullptr, true, w0, w1);
+            const uint16_t * s_pair = static_cast<const uint16_t *>(s_lut);
+            uint32_t e[6];
+            odce8_qtip_extract_e6_32(blk + 6, lane, e);
+            const uint32_t u0 = ((e[0] & 3u) << 12) | (e[1] << 6) | e[2];
+            const uint32_t u1 = ((e[1] & 3u) << 12) | (e[2] << 6) | e[3];
+            const uint32_t u2 = ((e[2] & 3u) << 12) | (e[3] << 6) | e[4];
+            const uint32_t u3 = ((e[3] & 3u) << 12) | (e[4] << 6) | e[5];
+            w0 = (uint32_t) s_pair[u0] | ((uint32_t) s_pair[u1] << 16);
+            w1 = (uint32_t) s_pair[u2] | ((uint32_t) s_pair[u3] << 16);
         } else {
             odce8_qtip_decode_lane_i8<6>(blk + 6, lane, c_odce8_qtip_lut, w0, w1);
         }
@@ -1998,8 +2029,48 @@ static __global__ void __launch_bounds__(128) k_odce8_t2_mul_mat_vec_q8_persist(
     }
 }
 
+// 16-warp (BS=512) Persistent Grid-Stride Decode GEMV (N == 1) sharing one 16/32 KiB LDS pair-LUT
+template <int TYPE>
+static __global__ void __launch_bounds__(512) k_odce8_t2_mul_mat_vec_q8_persist512(
+        const uint8_t  * __restrict__ W,
+        const int8_t   * __restrict__ x_q,
+        const float    * __restrict__ x_sc,
+        const uint32_t * __restrict__ e8p12_tab,
+        float * __restrict__ dst,
+        int M, int K) {
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    void * s_lut = smem_raw;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    odce8_t2_fill_codec_lut<TYPE, true>(s_lut, e8p12_tab, tid, 512);
+
+    const int g = lane >> 3;
+    const int nsb = K / QK_ODCE8_SB;
+    constexpr int SB = odce8_t2_sb_bytes<TYPE>();
+    const size_t row_bytes = (size_t) nsb * SB;
+    const int step = (int) gridDim.x * 16;
+
+    for (int row = (int) blockIdx.x * 16 + warp; row < M; row += step) {
+        float acc = 0.0f;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const int2 xq = *reinterpret_cast<const int2 *>(x_q + sb * 256 + lane * 8);
+            const float xs = x_sc[sb * 4 + g];
+            const uint8_t * blk = W + (size_t) row * row_bytes + (size_t) sb * SB;
+            float eff;
+            uint32_t w0, w1;
+            odce8_t2_load_sb_and_decode<TYPE, true>(blk, lane, s_lut, eff, w0, w1);
+            int isum = odce8_dp4a((int) w0, xq.x, 0);
+            isum = odce8_dp4a((int) w1, xq.y, isum);
+            acc = fmaf(eff * xs, (float) isum, acc);
+        }
+        const float v = odce8_warp_sum(acc);
+        if (lane == 0) dst[row] = v;
+    }
+}
+
 struct Odce8T2TuneCfg {
-    int decode_mode = 0;      // 0=direct, 1=persist_rb1, 2=persist_rb2
+    int decode_mode = 0;      // 0=direct, 1=persist_rb1, 2=persist_rb2, 3=nolut_rb1, 4=nolut_rb2, 5=persist512_pairlut
     int decode_blocks = 256;
     int decode_pairlut = 0;
     int prefill_pairlut = 0;
@@ -2009,7 +2080,7 @@ struct Odce8T2TuneCfg {
 };
 
 static inline bool odce8_t2_valid_tune_cfg(const Odce8T2TuneCfg & c) {
-    return c.decode_mode >= 0 && c.decode_mode <= 4 &&
+    return c.decode_mode >= 0 && c.decode_mode <= 5 &&
            c.decode_blocks >= 32 && c.decode_blocks <= 16384 &&
            (c.decode_pairlut == 0 || c.decode_pairlut == 1) &&
            (c.prefill_pairlut == 0 || c.prefill_pairlut == 1) &&
@@ -2080,6 +2151,13 @@ static float odce8_t2_bench_dec(
         } else if (dmode == 4) {
             dim3 grid((M + 7) / 8, 1, 1);
             k_odce8_t2_mul_mat_vec_q8_nolut<TYPE, 2><<<grid, 128, 0, stream>>>(W, x_q, x_sc, dst, M, K);
+        } else if (dmode == 5 && (TYPE == 48 || TYPE == 49)) {
+            if constexpr (TYPE == 48 || TYPE == 49) {
+                const int nblk = std::min(blocks, (M + 15) / 16);
+                dim3 grid(nblk, 1, 1);
+                constexpr size_t kS = odce8_t2_lut_bytes<TYPE, true>();
+                k_odce8_t2_mul_mat_vec_q8_persist512<TYPE><<<grid, 512, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+            }
         } else if (dmode == 0) {
             dim3 grid((M + 3) / 4, 1, 1);
             if constexpr (TYPE == 49) {
@@ -2109,10 +2187,11 @@ static float odce8_t2_bench_dec(
         }
     };
     launch();
+    launch();
     cudaEvent_t ev0, ev1;
     odce8_ev_create(&ev0); odce8_ev_create(&ev1);
     (void) cudaEventRecord(ev0, stream);
-    for (int i = 0; i < 6; ++i) launch();
+    for (int i = 0; i < 12; ++i) launch();
     (void) cudaEventRecord(ev1, stream);
     (void) cudaEventSynchronize(ev1);
     const float ms = odce8_ev_elapsed(ev0, ev1);
@@ -2197,7 +2276,7 @@ static Odce8T2TuneCfg odce8_t2_get_tune(
 
     const std::string cdir = odce8_cache_dir();
     char fname[128];
-    std::snprintf(fname, sizeof(fname), "llama_odce8_v3_%s_cu%d_t%d.cfg", arch.c_str(), cu_count, TYPE);
+    std::snprintf(fname, sizeof(fname), "llama_odce8_v4_%s_cu%d_t%d.cfg", arch.c_str(), cu_count, TYPE);
     const std::filesystem::path cpath = std::filesystem::path(cdir) / fname;
 
     // Fast path: load cached profile (< 1 ms)
@@ -2214,7 +2293,7 @@ static Odce8T2TuneCfg odce8_t2_get_tune(
         Odce8T2TuneCfg cfg = odce8_t2_default_tune(TYPE, cu_count);
         while (std::getline(ifs, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line == "schema=3") ok_hdr = true;
+            if (line == "schema=4") ok_hdr = true;
             else if (line == ("gpu_arch=" + arch)) ok_arch = true;
             else if (line == ("cu_count=" + std::to_string(cu_count))) ok_cu = true;
             else if (line == ("type=" + std::to_string(TYPE))) ok_type = true;
@@ -2225,7 +2304,7 @@ static Odce8T2TuneCfg odce8_t2_get_tune(
         }
         if (ok_hdr && ok_arch && ok_cu && ok_type && cfg.loaded) {
             g_odce8_t2_tune[dev][idx] = cfg;
-            GGML_LOG_INFO("[OctaQuanta AutoTune] Loaded cached profile v3 (t=%d, %s, %d CUs, dm=%d, tile=%d, pair=%d) from %s\n",
+            GGML_LOG_INFO("[OctaQuanta AutoTune] Loaded cached profile v4 (t=%d, %s, %d CUs, dm=%d, tile=%d, pair=%d) from %s\n",
                           TYPE, arch.c_str(), cu_count, cfg.decode_mode, cfg.prefill_tile, cfg.prefill_pairlut, cpath.string().c_str());
             return cfg;
         }
@@ -2284,6 +2363,8 @@ static Odce8T2TuneCfg odce8_t2_get_tune(
     try_d(4, b4, 0); // nolut_rb2 (0 LDS, 0 sync, 0 shuffles)
     if constexpr (TYPE == 48 || TYPE == 49) {
         try_d(2, b8, 1);
+        try_d(5, b4, 1);
+        if constexpr (TYPE == 48) try_d(5, b8, 1);
     } else {
         try_d(2, b8, 0);
     }
@@ -2326,7 +2407,7 @@ static Odce8T2TuneCfg odce8_t2_get_tune(
         {
             std::ofstream ofs(tmp_path, std::ios::out | std::ios::trunc);
             if (ofs) {
-                ofs << "schema=3\n"
+                ofs << "schema=4\n"
                     << "gpu_arch=" << arch << "\n"
                     << "cu_count=" << cu_count << "\n"
                     << "type=" << TYPE << "\n"
@@ -2349,7 +2430,7 @@ static Odce8T2TuneCfg odce8_t2_get_tune(
                 std::error_code rm_ec;
                 std::filesystem::remove(tmp_path, rm_ec);
             } else {
-                GGML_LOG_INFO("[OctaQuanta AutoTune] Tuned & cached v3 (t=%d, %s, %d CUs, dm=%d, tile=%d, pair=%d) in %.0f ms -> %s\n",
+                GGML_LOG_INFO("[OctaQuanta AutoTune] Tuned & cached v4 (t=%d, %s, %d CUs, dm=%d, tile=%d, pair=%d) in %.0f ms -> %s\n",
                               TYPE, arch.c_str(), cu_count, best.decode_mode, best.prefill_tile, best.prefill_pairlut, tune_ms, cpath.string().c_str());
             }
         } else {
@@ -2391,6 +2472,16 @@ static void odce8_t2_launch_vec_q8(
         dim3 ngrid((M + 7) / 8, 1, 1);
         k_odce8_t2_mul_mat_vec_q8_nolut<TYPE, 2><<<ngrid, 128, 0, stream>>>(W, x_q, x_sc, dst, M, K);
         return;
+    }
+    if (T == 1 && dmode == 5) {
+        if constexpr (TYPE == 48 || TYPE == 49) {
+            const int max_b = (env_blk > 0) ? env_blk : cfg.decode_blocks;
+            const int nblk = std::min(max_b, (M + 15) / 16);
+            dim3 pgrid(nblk, 1, 1);
+            constexpr size_t kS = odce8_t2_lut_bytes<TYPE, true>();
+            k_odce8_t2_mul_mat_vec_q8_persist512<TYPE><<<pgrid, 512, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+            return;
+        }
     }
     if (T == 1 && (dmode == 1 || dmode == 2)) {
         const int max_b = (env_blk > 0) ? env_blk : cfg.decode_blocks;

@@ -33,18 +33,18 @@ All published model repositories live in the **[`mhndayesh/octaquanta`](https://
 
 > **T-026 Flash Attention KV & 8K/16K Verification:** Vectorized `__align__(16)` `uint4` LUT loads (`odce8.cu`, `scratch_ops=0` on `gfx1030`/`gfx1100`/`gfx1201`) and compiled/verified all **10 valid Flash Attention KV pairs** (`f16`, `bf16`, `q8_0`, `q8_0-q4_0`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `f16-q8_0`, `q8_0-f16`). All 7 `v5` models passed **`5/5` buried needles at 3K, 8K (`7,135`-tok), and 16K (`14,855`-tok)** contexts (`0` echoes, `0` loops), with up to **`3,434 t/s` `pp16384`** (`q4_0` KV on `Ultra`). Full methodology, JSON & sanitized logs: [`OctaQuanta/audits/t026_logs/README.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t026_logs/README.md).
 
-### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`T-031` / `v0.5.0`)
+### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`T-035` / `v0.5.0`)
 
-Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT 16 GB, `gfx1201`, `-ngl 99 -fa 1 -ub 512`; **always use `-ub 512` on Windows 16 GB WDDM** because `-ub 1024` triggers WDDM eviction). All 5 `e4l4` variants fit **100% in 16 GB VRAM** with zero `-ot` CPU offload, using Block-256 GPU RHT, `64×128` Dense WMMA, fused Dense FFN (`ggml_odce8_rht_act_rht_split`), zero-LDS direct decode, and persistent AutoTune v3 cache (`ODCE8_AUTOTUNE` / `OCTAQUANTA_CACHE_DIR`). Full report: [`OctaQuanta/benchmarks/T031_MUSE15_REPORT.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/benchmarks/T031_MUSE15_REPORT.md).
+Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT 16 GB, `gfx1201`, `-ngl 99 -fa 1 -ub 512 -r 2`; **always use `-ub 512` on Windows 16 GB WDDM** because `-ub 1024` triggers WDDM eviction). All 5 `e4l4` variants fit **100% in 16 GB VRAM** with zero `-ot` CPU offload, using Block-256 GPU RHT, `64×128` Dense WMMA, fused Dense FFN (`ggml_odce8_rht_act_rht_split`), pure 32-bit `__funnelshift_r` QTIP extractors, `BS=512` persistent pair-LUT decode (`dmode=5`), and persistent AutoTune v4 cache (`ODCE8_AUTOTUNE` / `OCTAQUANTA_CACHE_DIR`). Full report: [`OctaQuanta/benchmarks/T031_MUSE15_REPORT.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/benchmarks/T031_MUSE15_REPORT.md).
 
 | Variant (`e4l4`) | Size (GiB) | WikiText-2 `60×512` PPL | 1-GPU `pp512 / tg128` | 2-GPU `pp2048 / tg128` (`-sm layer -ts 1/1`) |
 | --- | :---: | :---: | :---: | :---: |
 | **Meta Official `INT4-Q4_K`** | `14.60` | `6.8444` | `1,494.0 / 37.7` | `2,173.2 / 31.2` |
-| **`muse15_s4k`** | **`13.78`** (`-0.82`) | **`6.7764`** *(beats Meta!)* | `1,126.3 / 37.0` | `1,680.1 / 30.0` |
-| **`muse15_qtip30`** | `10.87` (`-3.73`) | `6.9520` | `1,008.8 / 23.2` | `1,507.0 / 20.7` |
-| **`muse15_qtip_mix`** | `10.19` (`-4.41`) | `7.0435` | `1,014.3 / 25.4` | `1,512.0 / 22.2` |
-| **`muse15_qtip25`** | `9.42` (`-5.18`) | `7.2505` | `1,016.9 / 28.4` | `1,511.9 / 23.6` |
-| **`muse15_e8p12`** | **`7.96`** (`-6.64`) | `8.0740` | **`1,250.5 / 44.2`** (`+17.2%` vs Meta) | `1,753.4 / 39.3` (`+25.8%` vs Meta) |
+| **`muse15_s4k`** | **`13.78`** (`-0.82`) | **`6.7764`** *(beats Meta!)* | `1,176.7 / 37.0` | `1,751.4 / 35.6` |
+| **`muse15_qtip30`** | `10.87` (`-3.73`) | `6.9520` | `1,038.6 / 29.3` | `1,547.9 / 28.5` |
+| **`muse15_qtip_mix`** | `10.19` (`-4.41`) | `7.0435` | `1,033.4 / 28.6` | `1,538.8 / 26.1` |
+| **`muse15_qtip25`** | `9.42` (`-5.18`) | `7.2505` | `1,023.3 / 28.6` | `1,524.4 / 27.4` |
+| **`muse15_e8p12`** | **`7.96`** (`-6.64`) | `8.0740` | **`1,247.1 / 42.4`** (`+12.5%` vs Meta) | `1,850.3 / 41.9` (`+34.2%` vs Meta) |
 
 ![Muse-Glimmer-1.5-30B Size & Quality vs. Meta BF16 and INT4-Q4_K](docs/assets/muse15_quality_vs_size.png)
 
