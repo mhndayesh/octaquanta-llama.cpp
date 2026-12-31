@@ -68,7 +68,7 @@ Standard scalar quantization rounds each weight individually. OctaQuanta jointly
 
 No model-specific edits are required to run a new architecture with OctaQuanta weights. Quantize any supported **Dense (`llama`, `mistral`, `qwen2`, `smollm3`, `qwen3`, `gemma2`, `gemma3`, `muse_glimmer`), MoE (`qwen3_moe`, `mixtral`, `qwen4exp`), or DeepSeek MLA (`deepseek_v2`, `deepseek_v3`)** checkpoint with `octaquanta-quantize` in [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta):
 
-- **Block-256 RHT & GeGLU (`src/llama-model.cpp`, `src/llama-graph.cpp`, `ggml/src/ggml-cuda/odce8.cu`, `ggml/src/ggml-metal/kernels/odce8.metal`, `ggml/src/ggml-sycl/odce8.{hpp,cpp}`, `ggml/src/ggml-cpu/ops.cpp`):** Reads `odce8.rht_block_size` (`0` = legacy full-dim, `256` = Block-256 Hadamard) and dispatches SwiGLU or GeGLU (`LLM_FFN_GELU`) via `ggml_odce8_rht_ext` / `ggml_odce8_rht_act_rht` across **CPU, ROCm/HIP, CUDA/IMMA, Metal, and SYCL** (with GPU Block-256 RHT, `64×128`/`128×128` Dense WMMA, fused Dense FFN `ggml_odce8_rht_act_rht_split` reusing `GGML_OP_ODCE8_RHT_SWIGLU_RHT`, zero-LDS direct decode GEMV, and persistent AutoTune v3 cache via `ODCE8_AUTOTUNE` / `OCTAQUANTA_CACHE_DIR`).
+- **Block-256 RHT & GeGLU (`src/llama-model.cpp`, `src/llama-graph.cpp`, `ggml/src/ggml-cuda/odce8.cu`, `ggml/src/ggml-metal/kernels/odce8.metal`, `ggml/src/ggml-sycl/odce8.{hpp,cpp}`, `ggml/src/ggml-cpu/ops.cpp`):** Reads `odce8.rht_block_size` (`0` = legacy full-dim, `256` = Block-256 Hadamard) and dispatches SwiGLU or GeGLU (`LLM_FFN_GELU`) via `ggml_odce8_rht_ext` / `ggml_odce8_rht_act_rht` across **CPU, ROCm/HIP, CUDA/IMMA, Metal, and SYCL** (with GPU Block-256 RHT, `64×128`/`128×128` Dense WMMA, fused Dense FFN `ggml_odce8_rht_act_rht_split` reusing `GGML_OP_ODCE8_RHT_SWIGLU_RHT`, pure 32-bit `__funnelshift_r` QTIP extractors, `BS=512` persistent pair-LUT decode `dmode=5`, and persistent AutoTune v4 cache via `ODCE8_AUTOTUNE` / `OCTAQUANTA_CACHE_DIR`, `T-035`).
 - **Dynamic RHT signs (`src/llama-model.cpp`):** `load_tensors_odce8()` scans GGUF metadata and loads *every* `odce8.rht_signs.<dim>` KV array present (normalized per unique device `buft` + `dev_output` + CPU).
 - **Thread-safe Engram signs (`ggml/src/ggml-quants.c`):** `odce8.engram_rht_signs` is reference-counted across loaded models, rejecting conflicting sign vectors instead of corrupting an already-loaded model.
 - **Automatic `H-SVD` residuals (`src/llama-model.cpp`):** `create_tensor()` automatically attaches `<weight>.odc_a` / `<weight>.odc_b` whenever present on any `ODCE8_3B` or `ODCE8_2B` 2D projection.
@@ -102,18 +102,18 @@ The published **`Qwen4-35B-A3B`** Tier 2 (`v5`) suite lives at [`mhndayesh/Qwen4
 
 > Stock `llama.cpp` builds and unmodified GUIs (such as stock LM Studio) do not recognize `GGML_TYPE_ODCE8_*` tensor types yet. Use `llama-server`, `llama-cli`, or `llama-bench` built from this fork.
 
-### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`T-031` / `v0.5.0`)
+### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`T-035` / `v0.5.0`)
 
-Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT 16 GB, `gfx1201`, `-ngl 99 -fa 1 -ub 512`; **always use `-ub 512` on Windows 16 GB WDDM** because `-ub 1024` triggers WDDM eviction). All 5 `e4l4` variants fit **100% in 16 GB VRAM** with zero `-ot` CPU offload.
+Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT 16 GB, `gfx1201`, `-ngl 99 -fa 1 -ub 512 -r 2`; **always use `-ub 512` on Windows 16 GB WDDM** because `-ub 1024` triggers WDDM eviction). All 5 `e4l4` variants fit **100% in 16 GB VRAM** with zero `-ot` CPU offload, using pure 32-bit `__funnelshift_r` QTIP extractors, `BS=512` persistent pair-LUT decode (`dmode=5`), and persistent AutoTune v4 cache (`ODCE8_AUTOTUNE`).
 
 | Variant (`e4l4`) | Size (GiB) | WikiText-2 `60×512` PPL | 1-GPU `pp512 / tg128` | 2-GPU `pp2048 / tg128` (`-sm layer -ts 1/1`) |
 | --- | :---: | :---: | :---: | :---: |
 | **Meta Official `INT4-Q4_K`** | `14.60` | `6.8444` | `1,494.0 / 37.7` | `2,173.2 / 31.2` |
-| **`muse15_s4k`** | **`13.78`** (`-0.82`) | **`6.7764`** *(beats Meta!)* | `1,126.3 / 37.0` | `1,680.1 / 30.0` |
-| **`muse15_qtip30`** | `10.87` (`-3.73`) | `6.9520` | `1,008.8 / 23.2` | `1,507.0 / 20.7` |
-| **`muse15_qtip_mix`** | `10.19` (`-4.41`) | `7.0435` | `1,014.3 / 25.4` | `1,512.0 / 22.2` |
-| **`muse15_qtip25`** | `9.42` (`-5.18`) | `7.2505` | `1,016.9 / 28.4` | `1,511.9 / 23.6` |
-| **`muse15_e8p12`** | **`7.96`** (`-6.64`) | `8.0740` | **`1,250.5 / 44.2`** (`+17.2%` vs Meta) | `1,753.4 / 39.3` (`+25.8%` vs Meta) |
+| **`muse15_s4k`** | **`13.78`** (`-0.82`) | **`6.7764`** *(beats Meta!)* | `1,176.7 / 37.0` | `1,751.4 / 35.6` |
+| **`muse15_qtip30`** | `10.87` (`-3.73`) | `6.9520` | `1,038.6 / 29.3` | `1,547.9 / 28.5` |
+| **`muse15_qtip_mix`** | `10.19` (`-4.41`) | `7.0435` | `1,033.4 / 28.6` | `1,538.8 / 26.1` |
+| **`muse15_qtip25`** | `9.42` (`-5.18`) | `7.2505` | `1,023.3 / 28.6` | `1,524.4 / 27.4` |
+| **`muse15_e8p12`** | **`7.96`** (`-6.64`) | `8.0740` | **`1,247.1 / 42.4`** (`+12.5%` vs Meta) | `1,850.3 / 41.9` (`+34.2%` vs Meta) |
 
 ![Muse-Glimmer-1.5-30B Size & Quality vs. Meta BF16 and INT4-Q4_K](assets/muse15_quality_vs_size.png)
 
@@ -272,7 +272,7 @@ For **`qwen4_v5_qtip30`** on a 16 GB GPU, add `-ctk q8_0 -ctv q8_0` (or `-sm lay
 | `ODCE8_MTP_HEAD_Q4` | **`1`** | Auto-enabled `S-005` `Q4_G64` MTP draft head (`1.86×` faster draft head). Set `0` to disable. |
 | `ODCE8_WMMA_I8` | `1` | Enables portable INT8 activation quantization + RDNA4 INT8 WMMA prefill (`0` uses FP16 WMMA). |
 | `ODCE8_CUDA_IMMA` | `1` *(on `sm_75+`)* | Enables NVIDIA Tensor Core INT8 IMMA GEMM dispatch on `sm_75+` (`T-032`). Set `0` to disable. |
-| `ODCE8_AUTOTUNE` | `auto` | Dense hardware auto-tuner (`auto` \| `0` \| `force`); persists `llama_odce8_v3_*.cfg` profiles (`T-031`). |
+| `ODCE8_AUTOTUNE` | `auto` | Dense hardware auto-tuner (`auto` \| `0` \| `force`); persists `llama_odce8_v4_*.cfg` profiles (`T-035`; rejects `TILE=2`, validates headers, 8-iter warmup, atomic writes). |
 | `OCTAQUANTA_CACHE_DIR` | platform default | Override persistent AutoTune cache directory (`%LOCALAPPDATA%\OctaQuanta\cache` on Windows, `$XDG_CACHE_HOME/octaquanta` on Linux/macOS). |
 | `ODCE8_FUSED_DENSE_FFN` | `1` | Enables fused Dense FFN RHT+act+RHT (`ggml_odce8_rht_act_rht_split`). Set `0` to disable. |
 | `ODCE8_MOE_MIN_WEIGHT` | `0.00` | Lossless by default (`0.00`). Opt-in MoE router weight pruning threshold. |
