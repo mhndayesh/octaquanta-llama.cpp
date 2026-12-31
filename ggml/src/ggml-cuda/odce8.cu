@@ -136,7 +136,7 @@ static __global__ void k_odce8_cuda_imma_compiled_probe(int * out) {
 }
 #endif
 
-static inline bool odce8_has_cuda_imma_dev(const ggml_backend_cuda_context & ctx) {
+static inline bool odce8_has_cuda_imma_dev(ggml_backend_cuda_context & ctx) {
 #if !defined(GGML_USE_HIP)
     if (odce8_force_dp4a_tiled()) return false;
     static const bool env_on = []() {
@@ -151,10 +151,13 @@ static inline bool odce8_has_cuda_imma_dev(const ggml_backend_cuda_context & ctx
     static std::atomic<int> probe_ok[GGML_CUDA_MAX_DEVICES]{};
     int st = probe_ok[dev].load(std::memory_order_acquire);
     if (st == 0) {
+        const cudaStream_t stream = ctx.stream();
+        if (odce8_stream_is_capturing(stream)) {
+            return false;
+        }
+        ggml_cuda_set_device(dev);
         int * d_flag = nullptr;
         int h_flag = 0;
-        // stream() is not const in ggml_backend_cuda_context
-        const cudaStream_t stream = const_cast<ggml_backend_cuda_context &>(ctx).stream();
         if (cudaMalloc(&d_flag, sizeof(int)) == cudaSuccess) {
             k_odce8_cuda_imma_compiled_probe<<<1, 1, 0, stream>>>(d_flag);
             if (cudaMemcpyAsync(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
@@ -178,7 +181,7 @@ static inline bool odce8_has_cuda_imma_dev(const ggml_backend_cuda_context & ctx
 #endif
 }
 
-static inline void odce8_log_device_once(const ggml_backend_cuda_context & ctx) {
+static inline void odce8_log_device_once(ggml_backend_cuda_context & ctx) {
     static std::atomic<bool> logged[GGML_CUDA_MAX_DEVICES];
     const int dev = ctx.device;
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return;

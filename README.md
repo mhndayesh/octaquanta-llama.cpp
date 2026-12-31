@@ -50,6 +50,18 @@ Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT
 
 ![octaquanta-llama.cpp Muse-Glimmer-1.5-30B Speed vs. Meta INT4-Q4_K](docs/assets/muse15_llamacpp_speed.png)
 
+#### Community NVIDIA Hardware Benchmark (`RTX 5070 Ti 16 GB`, `CUDA 13.1`, PR [#1](https://github.com/mhndayesh/octaquanta-llama.cpp/pull/1) by `@Aishor`)
+
+Measured on Windows 11, driver `581.80`, `CUDA 13.1`, `llama-server`, **`32,768` ctx filled (`32,240` prompt + `512` gen)**, `-fa on -ub 512`, KV `f16`:
+
+| Variant (`e4l4` GGUF) | Prompt (tok/s) | Generation (tok/s) | VRAM (MiB) | Notes |
+| --- | :---: | :---: | :---: | --- |
+| **`muse15_s4k`** | **`1,220`** | `46.6` | `14,586` | Best quality (`6.7764` PPL) |
+| **`muse15_qtip30`** | `612` | `41.4` | `11,608` | `ODCE8_CUDA_IMMA=0`: `224` pp / `40.9` tg (**2.73× IMMA speedup**) |
+| **`muse15_qtip_mix`** | `730` | `40.3` | `10,910` | Balanced Dense |
+| **`muse15_qtip25`** | `894` | `38.4` | `10,118` | Compact Dense |
+| **`muse15_e8p12`** | `1,118` | **`60.4`** | **`8,630`** | Fastest & smallest |
+
 ### What It Does & How It Works
 Instead of rounding each weight independently like standard scalar quantization, OctaQuanta quantizes weights in **8-dimensional lattice groups**:
 1. **Block-256 & Kronecker Randomized Hadamard Transform (`RHT`)** — a fast, matrix-free `O(d log d)` orthogonal rotation spreads outlier weights evenly across coordinates. **Block-256 RHT** (`odce8.rht_block_size = 256`) supports *any* dim divisible by 256 (with legacy full-dim `m × 2^k`, `m ∈ {1, 3}` retained for backward compatibility).
@@ -59,7 +71,7 @@ Instead of rounding each weight independently like standard scalar quantization,
 
 ### General Architecture Support (`T-028` / `T-031` / `T-032`)
 Works generically for **Dense (`llama`, `mistral`, `qwen2`, `smollm3`, `qwen3`, `gemma2`, `gemma3`, `muse_glimmer`), MoE (`qwen3_moe`, `mixtral`, `qwen4exp`), and DeepSeek MLA (`deepseek_v2`, `deepseek_v3`)** models — quantize any supported HF checkpoint with `octaquanta-quantize` in [`mhndayesh/OctaQuanta`](https://github.com/mhndayesh/OctaQuanta):
-- Supports **4-vendor native GPU execution (`T-032`)** via `.github/workflows/octaquanta-4vendor-ci.yml`: **AMD ROCm/HIP** (live-verified on RX 9070 XT `gfx1201`), **NVIDIA CUDA** (INT8 IMMA `sm_75+`, `ODCE8_CUDA_IMMA=0`), **Apple Silicon Metal** (`odce8.metal`, all 7 types `44..50` + 6 ops + `32×32` `simdgroup_float8x8`), and **Intel Arc SYCL** (`odce8.{hpp,cpp}`, all 7 types `44..50` + 6 ops + SLM-tiled `32×32` GEMM). *Verification status: AMD RDNA4 (`gfx1201`) is live-verified; NVIDIA IMMA, Apple Metal, and Intel SYCL are host-emulated math-parity verified & CI-wired (awaiting community hardware validation).*
+- Supports **4-vendor native GPU execution (`T-032`)** via `.github/workflows/octaquanta-4vendor-ci.yml`: **AMD ROCm/HIP** (live-verified on RX 9070 XT `gfx1201`), **NVIDIA CUDA** (INT8 IMMA `sm_75+`, `ODCE8_CUDA_IMMA=0`, **community-verified on RTX 5070 Ti `CUDA 13.1`**, PR [#1](https://github.com/mhndayesh/octaquanta-llama.cpp/pull/1)), **Apple Silicon Metal** (`odce8.metal`, all 7 types `44..50` + 6 ops + `32×32` `simdgroup_float8x8`), and **Intel Arc SYCL** (`odce8.{hpp,cpp}`, all 7 types `44..50` + 6 ops + SLM-tiled `32×32` GEMM). *Verification status: AMD RDNA4 (`gfx1201`) is live-verified; NVIDIA CUDA IMMA (`octaquanta-llama.cpp`) is community-verified on RTX 5070 Ti (`CUDA 13.1`); Apple Metal, Intel SYCL, and non-RDNA4 AMD are host-emulated math-parity verified & CI-wired (awaiting community hardware validation).*
 - Supports both **Block-256 RHT** (`odce8.rht_block_size = 256`, any dim divisible by 256) and legacy full-dim `m ∈ {1, 3} × 2^k` RHT, plus **GeGLU (`LLM_FFN_GELU`)** alongside SwiGLU in CPU/CUDA/HIP kernels
 - Dense RDNA3/4 INT8 WMMA prefill (`64×128`/`128×128`), fused Dense FFN (`ggml_odce8_rht_act_rht_split`), pure 32-bit `__funnelshift_r` QTIP extractors, `BS=512` persistent pair-LUT decode (`dmode=5`), and persistent AutoTune v4 cache (`ODCE8_AUTOTUNE`, `OCTAQUANTA_CACHE_DIR`)
 - Automatically loads any `odce8.rht_signs.<dim>` metadata key (per unique device `buft` + CPU) and refcounted `odce8.engram_rht_signs`

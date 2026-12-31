@@ -119,6 +119,18 @@ Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT
 
 ![octaquanta-llama.cpp Muse-Glimmer-1.5-30B Speed vs. Meta INT4-Q4_K](assets/muse15_llamacpp_speed.png)
 
+#### Community NVIDIA Hardware Benchmark (`RTX 5070 Ti 16 GB`, `CUDA 13.1`, PR [#1](https://github.com/mhndayesh/octaquanta-llama.cpp/pull/1) by `@Aishor`)
+
+Measured on Windows 11, driver `581.80`, `CUDA 13.1`, `llama-server`, **`32,768` ctx filled (`32,240` prompt + `512` gen)**, `-fa on -ub 512`, KV `f16`:
+
+| Variant (`e4l4` GGUF) | Prompt (tok/s) | Generation (tok/s) | VRAM (MiB) | Notes |
+| --- | :---: | :---: | :---: | --- |
+| **`muse15_s4k`** | **`1,220`** | `46.6` | `14,586` | Best quality (`6.7764` PPL) |
+| **`muse15_qtip30`** | `612` | `41.4` | `11,608` | `ODCE8_CUDA_IMMA=0`: `224` pp / `40.9` tg (**2.73× IMMA speedup**) |
+| **`muse15_qtip_mix`** | `730` | `40.3` | `10,910` | Balanced Dense |
+| **`muse15_qtip25`** | `894` | `38.4` | `10,118` | Compact Dense |
+| **`muse15_e8p12`** | `1,118` | **`60.4`** | **`8,630`** | Fastest & smallest |
+
 ---
 
 ## 1-Click Prebuilt Release & Auto-Detect Launcher
