@@ -102,7 +102,7 @@ The published **`Qwen4-35B-A3B`** Tier 2 (`v5`) suite lives at [`mhndayesh/Qwen4
 
 > Stock `llama.cpp` builds and unmodified GUIs (such as stock LM Studio) do not recognize `GGML_TYPE_ODCE8_*` tensor types yet. Use `llama-server`, `llama-cli`, or `llama-bench` built from this fork.
 
-### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`T-035` / `v0.5.0`)
+### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`T-035` / `v0.5.1`)
 
 Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT 16 GB, `gfx1201`, `-ngl 99 -fa 1 -ub 512 -r 2`; **always use `-ub 512` on Windows 16 GB WDDM** because `-ub 1024` triggers WDDM eviction). All 5 `e4l4` variants fit **100% in 16 GB VRAM** with zero `-ot` CPU offload, using pure 32-bit `__funnelshift_r` QTIP extractors, `BS=512` persistent pair-LUT decode (`dmode=5`), and persistent AutoTune v4 cache (`ODCE8_AUTOTUNE`).
 
@@ -123,12 +123,12 @@ Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT
 
 ## 1-Click Prebuilt Release & Auto-Detect Launcher
 
-No compiler required on Windows — grab the latest release from **[GitHub Releases (`v0.5.0`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.5.0)**:
+No compiler required on Windows — grab the latest release from **[GitHub Releases (`v0.5.1`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.5.1)**:
 
 | Asset | Target Hardware | Contents |
 | --- | --- | --- |
-| `octaquanta-llama-v0.5.0-win-x64-rocm-rdna234.zip` | 9-arch AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`) | `bin/rocm/` (with bundled ROCm runtime DLLs) + `bin/cpu/` AVX2 fallback + 1-click launcher |
-| `octaquanta-llama-v0.5.0-win-x64-cpu-avx2.zip` | Universal Windows x86-64 CPU (AVX2) | `bin/cpu/` + 1-click launcher |
+| `octaquanta-llama-v0.5.1-win-x64-rocm-rdna234.zip` | 9-arch AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`) | `bin/rocm/` (with bundled ROCm runtime DLLs) + `bin/cpu/` AVX2 fallback + 1-click launcher |
+| `octaquanta-llama-v0.5.1-win-x64-cpu-avx2.zip` | Universal Windows x86-64 CPU (AVX2) | `bin/cpu/` + 1-click launcher |
 
 1. Extract the zip anywhere.
 2. Double-click **`Start-OctaQuanta-Chat.bat`**.

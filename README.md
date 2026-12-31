@@ -33,7 +33,7 @@ All published model repositories live in the **[`mhndayesh/octaquanta`](https://
 
 > **T-026 Flash Attention KV & 8K/16K Verification:** Vectorized `__align__(16)` `uint4` LUT loads (`odce8.cu`, `scratch_ops=0` on `gfx1030`/`gfx1100`/`gfx1201`) and compiled/verified all **10 valid Flash Attention KV pairs** (`f16`, `bf16`, `q8_0`, `q8_0-q4_0`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `f16-q8_0`, `q8_0-f16`). All 7 `v5` models passed **`5/5` buried needles at 3K, 8K (`7,135`-tok), and 16K (`14,855`-tok)** contexts (`0` echoes, `0` loops), with up to **`3,434 t/s` `pp16384`** (`q4_0` KV on `Ultra`). Full methodology, JSON & sanitized logs: [`OctaQuanta/audits/t026_logs/README.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/audits/t026_logs/README.md).
 
-### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`T-035` / `v0.5.0`)
+### Dense Benchmarks — `Muse-Glimmer-1.5-30B` (`T-035` / `v0.5.1`)
 
 Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT 16 GB, `gfx1201`, `-ngl 99 -fa 1 -ub 512 -r 2`; **always use `-ub 512` on Windows 16 GB WDDM** because `-ub 1024` triggers WDDM eviction). All 5 `e4l4` variants fit **100% in 16 GB VRAM** with zero `-ot` CPU offload, using Block-256 GPU RHT, `64×128` Dense WMMA, fused Dense FFN (`ggml_odce8_rht_act_rht_split`), pure 32-bit `__funnelshift_r` QTIP extractors, `BS=512` persistent pair-LUT decode (`dmode=5`), and persistent AutoTune v4 cache (`ODCE8_AUTOTUNE` / `OCTAQUANTA_CACHE_DIR`). Full report: [`OctaQuanta/benchmarks/T031_MUSE15_REPORT.md`](https://github.com/mhndayesh/OctaQuanta/blob/main/benchmarks/T031_MUSE15_REPORT.md).
 
@@ -74,10 +74,10 @@ Works generically for **Dense (`llama`, `mistral`, `qwen2`, `smollm3`, `qwen3`, 
 
 ### 1-Click Prebuilt Download (Windows) & Auto-Detect Launcher
 
-No compiler needed on Windows: download the latest zip from **[GitHub Releases (`v0.5.0`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.5.0)**, extract it, and double-click **`Start-OctaQuanta-Chat.bat`**:
+No compiler needed on Windows: download the latest zip from **[GitHub Releases (`v0.5.1`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.5.1)**, extract it, and double-click **`Start-OctaQuanta-Chat.bat`**:
 
-- **`octaquanta-llama-v0.5.0-win-x64-rocm-rdna234.zip`** — 9-arch AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`) with bundled ROCm runtime DLLs + built-in CPU (AVX2) fallback
-- **`octaquanta-llama-v0.5.0-win-x64-cpu-avx2.zip`** — Universal x86-64 CPU (AVX2)
+- **`octaquanta-llama-v0.5.1-win-x64-rocm-rdna234.zip`** — 9-arch AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`) with bundled ROCm runtime DLLs + built-in CPU (AVX2) fallback
+- **`octaquanta-llama-v0.5.1-win-x64-cpu-avx2.zip`** — Universal x86-64 CPU (AVX2)
 
 The launcher automatically detects your CPU, RAM, and GPU, selects the best backend (`rocm` / `cuda` / `sycl` / `cpu`), lets you pick a local `.gguf` or download any **`Qwen4-35B-A3B`** Tier 2 (`v5`) or **`Muse-Glimmer-1.5-30B`** (`e4l4`) variant directly from Hugging Face, applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `ODCE8_AUTOTUNE=auto`, `-ub 512` for `Muse-Glimmer-1.5-30B` on Windows 16 GB WDDM, `MTP(2)` for `Qwen4`, and `-ctk/-ctv q8_0` for `qwen4_v5_qtip30` on 16 GB GPUs), starts `llama-server`, and opens the Web Chat UI in your browser.
 
