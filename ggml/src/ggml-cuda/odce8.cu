@@ -153,10 +153,12 @@ static inline bool odce8_has_cuda_imma_dev(const ggml_backend_cuda_context & ctx
     if (st == 0) {
         int * d_flag = nullptr;
         int h_flag = 0;
+        // stream() is not const in ggml_backend_cuda_context
+        const cudaStream_t stream = const_cast<ggml_backend_cuda_context &>(ctx).stream();
         if (cudaMalloc(&d_flag, sizeof(int)) == cudaSuccess) {
-            k_odce8_cuda_imma_compiled_probe<<<1, 1, 0, ctx.stream()>>>(d_flag);
-            if (cudaMemcpyAsync(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost, ctx.stream()) == cudaSuccess &&
-                cudaStreamSynchronize(ctx.stream()) == cudaSuccess) {
+            k_odce8_cuda_imma_compiled_probe<<<1, 1, 0, stream>>>(d_flag);
+            if (cudaMemcpyAsync(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+                cudaStreamSynchronize(stream) == cudaSuccess) {
                 st = (h_flag == 1) ? 1 : -1;
             } else {
                 (void) cudaGetLastError();
