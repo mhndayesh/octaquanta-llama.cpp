@@ -136,6 +136,9 @@ static __global__ void k_odce8_cuda_imma_compiled_probe(int * out) {
 }
 #endif
 
+static inline void odce8_ensure_qtip_pair_luts(int dev, cudaStream_t stream = nullptr);
+static inline void odce8_ensure_e8p12_const(int dev, cudaStream_t stream = nullptr);
+
 static inline bool odce8_has_cuda_imma_dev(ggml_backend_cuda_context & ctx) {
 #if !defined(GGML_USE_HIP)
     if (odce8_force_dp4a_tiled()) return false;
@@ -147,31 +150,21 @@ static inline bool odce8_has_cuda_imma_dev(ggml_backend_cuda_context & ctx) {
     const int dev = ctx.device;
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return false;
     const int cc = ggml_cuda_info().devices[dev].cc;
-    if (cc < GGML_CUDA_CC_TURING) return false;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_TURING) return false;
     static std::atomic<int> probe_ok[GGML_CUDA_MAX_DEVICES]{};
     int st = probe_ok[dev].load(std::memory_order_acquire);
     if (st == 0) {
-        const cudaStream_t stream = ctx.stream();
-        if (odce8_stream_is_capturing(stream)) {
-            return false;
-        }
+        int prev_phys = 0;
+        const bool have_prev = (cudaGetDevice(&prev_phys) == cudaSuccess);
+        const int phys = ggml_cuda_info().devices[dev].physical_device;
         ggml_cuda_set_device(dev);
-        int * d_flag = nullptr;
-        int h_flag = 0;
-        if (cudaMalloc(&d_flag, sizeof(int)) == cudaSuccess) {
-            k_odce8_cuda_imma_compiled_probe<<<1, 1, 0, stream>>>(d_flag);
-            if (cudaMemcpyAsync(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
-                cudaStreamSynchronize(stream) == cudaSuccess) {
-                st = (h_flag == 1) ? 1 : -1;
-            } else {
-                (void) cudaGetLastError();
-                st = -1;
-            }
-            (void) cudaFree(d_flag);
-        } else {
-            (void) cudaGetLastError();
-            st = -1;
-        }
+        cudaFuncAttributes attr{};
+        const cudaError_t ae = cudaFuncGetAttributes(&attr, k_odce8_cuda_imma_compiled_probe);
+        if (ae != cudaSuccess) (void) cudaGetLastError();
+        if (have_prev && phys != prev_phys) (void) cudaSetDevice(prev_phys);
+        const bool compiled_ok = (ae == cudaSuccess) && (attr.binaryVersion >= 75) &&
+                                 (attr.ptxVersion == 0 || attr.ptxVersion >= 75);
+        st = compiled_ok ? 1 : -1;
         probe_ok[dev].store(st, std::memory_order_release);
     }
     return st == 1;
@@ -187,11 +180,19 @@ static inline void odce8_log_device_once(ggml_backend_cuda_context & ctx) {
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return;
     if (logged[dev].exchange(true, std::memory_order_relaxed)) return;
 
-    cudaDeviceProp prop{};
     const int phys = ggml_cuda_info().devices[dev].physical_device;
+    int prev_phys = 0;
+    const bool have_prev = (cudaGetDevice(&prev_phys) == cudaSuccess);
+    if (have_prev && phys != prev_phys) ggml_cuda_set_device(dev);
+    cudaDeviceProp prop{};
     const bool has_prop = (cudaGetDeviceProperties(&prop, phys) == cudaSuccess);
     size_t free_b = 0, total_b = 0;
     const bool has_mem = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+    if (have_prev && phys != prev_phys) (void) cudaSetDevice(prev_phys);
+    if (!odce8_stream_is_capturing(ctx.stream())) {
+        odce8_ensure_qtip_pair_luts(dev, ctx.stream());
+        odce8_ensure_e8p12_const(dev, ctx.stream());
+    }
 
     const char * path = "CUDA dp4a-tiled";
 #if defined(GGML_USE_HIP)
@@ -301,7 +302,7 @@ void ggml_cuda_odce8_invalidate_range(int device, const void * base, size_t size
     auto ensure_dev = [&]() {
         if (!freed_any) {
             (void) cudaGetDevice(&prev_dev);
-            (void) cudaSetDevice(device);
+            ggml_cuda_set_device(device);
             freed_any = true;
         }
     };
@@ -926,8 +927,8 @@ alignas(16) static __device__ __constant__ int8_t c_odce8_qtip_lut[256] = {
       68,   70,   71,   73,   75,   77,   79,   81,   83,   86,   89,   93,   97,  103,  111,  127
 };
 
-static __device__ uint16_t d_odce8_qtip25_pair[8192];
-static __device__ uint16_t d_odce8_qtip30_pair[16384];
+alignas(16) static __device__ uint16_t d_odce8_qtip25_pair[8192];
+alignas(16) static __device__ uint16_t d_odce8_qtip30_pair[16384];
 static __constant__ uint2 c_odce8_e8p12_tab_x2[256];
 static std::atomic<bool> g_odce8_qtip_pair_ready[GGML_CUDA_MAX_DEVICES];
 static std::atomic<bool> g_odce8_e8p12_const_ready[GGML_CUDA_MAX_DEVICES];
@@ -960,8 +961,9 @@ static const int8_t k_odce8_qtip_lut_host[256] = {
       68,   70,   71,   73,   75,   77,   79,   81,   83,   86,   89,   93,   97,  103,  111,  127
 };
 
-static inline void odce8_ensure_qtip_pair_luts(int dev) {
+static inline void odce8_ensure_qtip_pair_luts(int dev, cudaStream_t stream) {
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return;
+    if (stream != nullptr && odce8_stream_is_capturing(stream)) return;
     if (g_odce8_qtip_pair_ready[dev].load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(g_odce8_qtip_pair_mtx);
     if (g_odce8_qtip_pair_ready[dev].load(std::memory_order_relaxed)) return;
@@ -981,27 +983,39 @@ static inline void odce8_ensure_qtip_pair_luts(int dev) {
     }
     int cur = 0;
     (void) cudaGetDevice(&cur);
-    if (dev != cur) ggml_cuda_set_device(dev);
+    const int phys = ggml_cuda_info().devices[dev].physical_device;
+    if (phys != cur) ggml_cuda_set_device(dev);
+    if (stream != nullptr) {
 #if defined(GGML_USE_HIP)
-    CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(d_odce8_qtip25_pair), h_p25, sizeof(h_p25)));
-    CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(d_odce8_qtip30_pair), h_p30, sizeof(h_p30)));
+        CUDA_CHECK(hipMemcpyToSymbolAsync(HIP_SYMBOL(d_odce8_qtip25_pair), h_p25, sizeof(h_p25), 0, hipMemcpyHostToDevice, stream));
+        CUDA_CHECK(hipMemcpyToSymbolAsync(HIP_SYMBOL(d_odce8_qtip30_pair), h_p30, sizeof(h_p30), 0, hipMemcpyHostToDevice, stream));
 #else
-    CUDA_CHECK(cudaMemcpyToSymbol(d_odce8_qtip25_pair, h_p25, sizeof(h_p25)));
-    CUDA_CHECK(cudaMemcpyToSymbol(d_odce8_qtip30_pair, h_p30, sizeof(h_p30)));
+        CUDA_CHECK(cudaMemcpyToSymbolAsync(d_odce8_qtip25_pair, h_p25, sizeof(h_p25), 0, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyToSymbolAsync(d_odce8_qtip30_pair, h_p30, sizeof(h_p30), 0, cudaMemcpyHostToDevice, stream));
 #endif
-    if (!odce8_stream_is_capturing(0)) {
-        // Ensure symbol upload completes before non-blocking streams read it
-        CUDA_CHECK(cudaStreamSynchronize(0));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    } else {
+#if defined(GGML_USE_HIP)
+        CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(d_odce8_qtip25_pair), h_p25, sizeof(h_p25)));
+        CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(d_odce8_qtip30_pair), h_p30, sizeof(h_p30)));
+#else
+        CUDA_CHECK(cudaMemcpyToSymbol(d_odce8_qtip25_pair, h_p25, sizeof(h_p25)));
+        CUDA_CHECK(cudaMemcpyToSymbol(d_odce8_qtip30_pair, h_p30, sizeof(h_p30)));
+#endif
+        if (!odce8_stream_is_capturing(0)) {
+            CUDA_CHECK(cudaStreamSynchronize(0));
+        }
     }
-    if (dev != cur) ggml_cuda_set_device(cur);
+    if (phys != cur) (void) cudaSetDevice(cur);
     g_odce8_qtip_pair_ready[dev].store(true, std::memory_order_release);
 }
 
 static std::atomic<uint32_t *> g_odce8_e8p12_tab[GGML_CUDA_MAX_DEVICES];
 static std::mutex g_odce8_e8p12_mtx;
 
-static inline void odce8_ensure_e8p12_const(int dev) {
+static inline void odce8_ensure_e8p12_const(int dev, cudaStream_t stream) {
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return;
+    if (stream != nullptr && odce8_stream_is_capturing(stream)) return;
     if (g_odce8_e8p12_const_ready[dev].load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(g_odce8_e8p12_mtx);
     if (g_odce8_e8p12_const_ready[dev].load(std::memory_order_relaxed)) return;
@@ -1035,25 +1049,37 @@ static inline void odce8_ensure_e8p12_const(int dev) {
     }
     int cur = 0;
     (void) cudaGetDevice(&cur);
-    if (dev != cur) ggml_cuda_set_device(dev);
+    const int phys = ggml_cuda_info().devices[dev].physical_device;
+    if (phys != cur) ggml_cuda_set_device(dev);
+    if (stream != nullptr) {
 #if defined(GGML_USE_HIP)
-    CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(c_odce8_e8p12_tab_x2), h_x2, sizeof(h_x2)));
+        CUDA_CHECK(hipMemcpyToSymbolAsync(HIP_SYMBOL(c_odce8_e8p12_tab_x2), h_x2, sizeof(h_x2), 0, hipMemcpyHostToDevice, stream));
 #else
-    CUDA_CHECK(cudaMemcpyToSymbol(c_odce8_e8p12_tab_x2, h_x2, sizeof(h_x2)));
+        CUDA_CHECK(cudaMemcpyToSymbolAsync(c_odce8_e8p12_tab_x2, h_x2, sizeof(h_x2), 0, cudaMemcpyHostToDevice, stream));
 #endif
-    if (!odce8_stream_is_capturing(0)) {
-        CUDA_CHECK(cudaStreamSynchronize(0));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    } else {
+#if defined(GGML_USE_HIP)
+        CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(c_odce8_e8p12_tab_x2), h_x2, sizeof(h_x2)));
+#else
+        CUDA_CHECK(cudaMemcpyToSymbol(c_odce8_e8p12_tab_x2, h_x2, sizeof(h_x2)));
+#endif
+        if (!odce8_stream_is_capturing(0)) {
+            CUDA_CHECK(cudaStreamSynchronize(0));
+        }
     }
-    if (dev != cur) ggml_cuda_set_device(cur);
+    if (phys != cur) (void) cudaSetDevice(cur);
     g_odce8_e8p12_const_ready[dev].store(true, std::memory_order_release);
 }
 
 static const uint32_t * odce8_get_e8p12_tab(ggml_backend_cuda_context & ctx) {
     const int dev = ctx.device;
-    uint32_t * p = g_odce8_e8p12_tab[dev].load(std::memory_order_acquire);
+    const int phys = ggml_cuda_info().devices[dev].physical_device;
+    if (phys < 0 || phys >= GGML_CUDA_MAX_DEVICES) return nullptr;
+    uint32_t * p = g_odce8_e8p12_tab[phys].load(std::memory_order_acquire);
     if (p) return p;
     std::lock_guard<std::mutex> lk(g_odce8_e8p12_mtx);
-    p = g_odce8_e8p12_tab[dev].load(std::memory_order_relaxed);
+    p = g_odce8_e8p12_tab[phys].load(std::memory_order_relaxed);
     if (p) return p;
     struct Cand { int n2; uint8_t v[8]; };
     Cand cands[1024];
@@ -1085,11 +1111,19 @@ static const uint32_t * odce8_get_e8p12_tab(ggml_backend_cuda_context & ctx) {
         h_tab[2 * i] = w0 | ((uint32_t) (par & 1u) << 31);
         h_tab[2 * i + 1] = w1;
     }
-    ggml_cuda_set_device(dev);
+    int cur = 0;
+    (void) cudaGetDevice(&cur);
+    if (phys != cur) ggml_cuda_set_device(dev);
     uint32_t * d_tab = nullptr;
     CUDA_CHECK(cudaMalloc(&d_tab, 2048));
-    CUDA_CHECK(cudaMemcpy(d_tab, h_tab, 2048, cudaMemcpyHostToDevice));
-    g_odce8_e8p12_tab[dev].store(d_tab, std::memory_order_release);
+    if (!odce8_stream_is_capturing(ctx.stream())) {
+        CUDA_CHECK(cudaMemcpyAsync(d_tab, h_tab, 2048, cudaMemcpyHostToDevice, ctx.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    } else {
+        CUDA_CHECK(cudaMemcpy(d_tab, h_tab, 2048, cudaMemcpyHostToDevice));
+    }
+    if (phys != cur) (void) cudaSetDevice(cur);
+    g_odce8_e8p12_tab[phys].store(d_tab, std::memory_order_release);
     return d_tab;
 }
 
@@ -1333,12 +1367,13 @@ static __global__ void k_dequant_odce8_t2(
 }
 
 static const uint32_t * odce8_get_e8p12_tab_cur() {
-    int dev = 0;
-    (void) cudaGetDevice(&dev);
-    uint32_t * p = g_odce8_e8p12_tab[dev].load(std::memory_order_acquire);
+    int phys = 0;
+    (void) cudaGetDevice(&phys);
+    if (phys < 0 || phys >= GGML_CUDA_MAX_DEVICES) return nullptr;
+    uint32_t * p = g_odce8_e8p12_tab[phys].load(std::memory_order_acquire);
     if (p) return p;
     std::lock_guard<std::mutex> lk(g_odce8_e8p12_mtx);
-    p = g_odce8_e8p12_tab[dev].load(std::memory_order_relaxed);
+    p = g_odce8_e8p12_tab[phys].load(std::memory_order_relaxed);
     if (p) return p;
     struct Cand { int n2; uint8_t v[8]; };
     Cand cands[1024]; int cnt = 0;
@@ -1365,11 +1400,10 @@ static const uint32_t * odce8_get_e8p12_tab_cur() {
         uint32_t w0=0,w1=0; std::memcpy(&w0,cands[i].v,4); std::memcpy(&w1,cands[i].v+4,4);
         h_tab[2*i] = w0 | ((uint32_t)(par&1u)<<31); h_tab[2*i+1] = w1;
     }
-    ggml_cuda_set_device(dev);
     uint32_t * d_tab = nullptr;
     CUDA_CHECK(cudaMalloc(&d_tab, 2048));
     CUDA_CHECK(cudaMemcpy(d_tab, h_tab, 2048, cudaMemcpyHostToDevice));
-    g_odce8_e8p12_tab[dev].store(d_tab, std::memory_order_release);
+    g_odce8_e8p12_tab[phys].store(d_tab, std::memory_order_release);
     return d_tab;
 }
 
@@ -1477,21 +1511,27 @@ static __global__ void __launch_bounds__(128) k_odce8_quant_x_i8_g64(
     const int lane = threadIdx.x & 31;
     const int g    = blockIdx.x * 4 + warp;
     const int row  = blockIdx.y;
-    if (row >= n_rows || lane >= 16) return;
+    if (row >= n_rows) return;
     const size_t base = ((size_t) row * n_grp + g) * 64;
-    const float4 v = *reinterpret_cast<const float4 *>(x + base + lane * 4);
-    float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float am = 0.0f;
+    if (lane < 16) {
+        v = *reinterpret_cast<const float4 *>(x + base + lane * 4);
+        am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    }
     am = fmaxf(am, odce8_shfl_xor(am, 8));
     am = fmaxf(am, odce8_shfl_xor(am, 4));
     am = fmaxf(am, odce8_shfl_xor(am, 2));
     am = fmaxf(am, odce8_shfl_xor(am, 1));
-    const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
     if (lane == 0) x_sc[(size_t) row * n_grp + g] = am * (1.0f / 127.0f);
-    const uint32_t q0 = (uint32_t) (uint8_t) max(-127, min(127, __float2int_rn(v.x * inv)));
-    const uint32_t q1 = (uint32_t) (uint8_t) max(-127, min(127, __float2int_rn(v.y * inv)));
-    const uint32_t q2 = (uint32_t) (uint8_t) max(-127, min(127, __float2int_rn(v.z * inv)));
-    const uint32_t q3 = (uint32_t) (uint8_t) max(-127, min(127, __float2int_rn(v.w * inv)));
-    *reinterpret_cast<uint32_t *>(x_q + base + lane * 4) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    if (lane < 16) {
+        const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+        const uint32_t q0 = (uint32_t) (uint8_t) max(-127, min(127, __float2int_rn(v.x * inv)));
+        const uint32_t q1 = (uint32_t) (uint8_t) max(-127, min(127, __float2int_rn(v.y * inv)));
+        const uint32_t q2 = (uint32_t) (uint8_t) max(-127, min(127, __float2int_rn(v.z * inv)));
+        const uint32_t q3 = (uint32_t) (uint8_t) max(-127, min(127, __float2int_rn(v.w * inv)));
+        *reinterpret_cast<uint32_t *>(x_q + base + lane * 4) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    }
 }
 
 template <int TYPE>
@@ -2191,15 +2231,23 @@ static float odce8_t2_bench_dec(
             }
         }
     };
+    (void) cudaGetLastError();
     launch();
     launch();
+    if (cudaGetLastError() != cudaSuccess) return 1e9f;
     cudaEvent_t ev0, ev1;
     odce8_ev_create(&ev0); odce8_ev_create(&ev1);
     (void) cudaEventRecord(ev0, stream);
     for (int i = 0; i < 12; ++i) launch();
+    const bool launch_ok = (cudaGetLastError() == cudaSuccess);
     (void) cudaEventRecord(ev1, stream);
-    (void) cudaEventSynchronize(ev1);
-    const float ms = odce8_ev_elapsed(ev0, ev1);
+    const bool sync_ok = launch_ok && (cudaEventSynchronize(ev1) == cudaSuccess);
+    float ms = 1e9f;
+    if (sync_ok) {
+        ms = odce8_ev_elapsed(ev0, ev1);
+    } else {
+        (void) cudaGetLastError();
+    }
     (void) cudaEventDestroy(ev0); (void) cudaEventDestroy(ev1);
     return ms;
 }
@@ -2219,11 +2267,13 @@ static float odce8_t2_bench_pf(
         const uint8_t * W, const int8_t * x_q, const float * x_sc, const uint32_t * e12,
         float * dst, int M, int K, int T, int use_pair, int tile_mode, bool use_cuda_imma, cudaStream_t stream) {
     const int nsb = K / QK_ODCE8_SB;
+    (void) cudaGetLastError();
     if (use_cuda_imma) {
         odce8_t2_launch_cuda_imma_tiled<TYPE>(W, x_q, x_sc, e12, dst, M, K, T, nsb, use_pair, tile_mode, stream);
     } else {
         odce8_t2_launch_wmma_tiled<TYPE>(W, x_q, x_sc, e12, dst, M, K, T, nsb, use_pair, tile_mode, stream);
     }
+    if (cudaGetLastError() != cudaSuccess) return 1e9f;
     cudaEvent_t ev0, ev1;
     odce8_ev_create(&ev0); odce8_ev_create(&ev1);
     (void) cudaEventRecord(ev0, stream);
@@ -2234,9 +2284,15 @@ static float odce8_t2_bench_pf(
             odce8_t2_launch_wmma_tiled<TYPE>(W, x_q, x_sc, e12, dst, M, K, T, nsb, use_pair, tile_mode, stream);
         }
     }
+    const bool launch_ok = (cudaGetLastError() == cudaSuccess);
     (void) cudaEventRecord(ev1, stream);
-    (void) cudaEventSynchronize(ev1);
-    const float ms = odce8_ev_elapsed(ev0, ev1);
+    const bool sync_ok = launch_ok && (cudaEventSynchronize(ev1) == cudaSuccess);
+    float ms = 1e9f;
+    if (sync_ok) {
+        ms = odce8_ev_elapsed(ev0, ev1);
+    } else {
+        (void) cudaGetLastError();
+    }
     (void) cudaEventDestroy(ev0); (void) cudaEventDestroy(ev1);
     return ms;
 }
@@ -2245,6 +2301,8 @@ template <int TYPE>
 static Odce8T2TuneCfg odce8_t2_get_tune(
         ggml_backend_cuda_context & ctx,
         const uint8_t * W, int M, int K, int T_hint, bool is_prefill) {
+    (void) T_hint;
+    (void) is_prefill;
     const int dev = ctx.device;
     const int idx = TYPE - 47;
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || idx < 0 || idx >= 4) {
@@ -2529,10 +2587,10 @@ void ggml_cuda_op_odce8_mul_mat_vec(
     odce8_log_device_once(ctx);
     if ((src0->type == GGML_TYPE_ODCE8_QTIP25 || src0->type == GGML_TYPE_ODCE8_QTIP30) &&
         !odce8_stream_is_capturing(ctx.stream())) {
-        odce8_ensure_qtip_pair_luts(ctx.device);
+        odce8_ensure_qtip_pair_luts(ctx.device, ctx.stream());
     }
     if (src0->type == GGML_TYPE_ODCE8_E8P12 && !odce8_stream_is_capturing(ctx.stream())) {
-        odce8_ensure_e8p12_const(ctx.device);
+        odce8_ensure_e8p12_const(ctx.device, ctx.stream());
     }
     const int K = (int) src0->ne[0];
     const int M = (int) src0->ne[1];
@@ -3470,15 +3528,14 @@ static __global__ void __launch_bounds__(128) k_q8_0_gemv_thin_k(
     const int sub_row = lane >> 3;   // 0..3
     const int blk_idx = lane & 7;    // 0..7
     const int row     = blockIdx.x * 16 + warp_id * 4 + sub_row;
-    if (row >= M) return;
+    const bool valid  = (row < M);
 
-    const block_q8_0 * blk = w + (size_t) row * 8 + blk_idx;
     const float4 * x4 = (const float4 *) x + blk_idx * 8;
-    float v = odce8_q8_0_block_dot(blk, x4);
+    float v = valid ? odce8_q8_0_block_dot(w + (size_t) row * 8 + blk_idx, x4) : 0.0f;
     v += odce8_shfl_xor(v, 4);
     v += odce8_shfl_xor(v, 2);
     v += odce8_shfl_xor(v, 1);
-    if (blk_idx == 0) dst[row] = v;
+    if (valid && blk_idx == 0) dst[row] = v;
 }
 
 void ggml_cuda_op_odce8_q8_0_gemv_thin_m(
@@ -5446,17 +5503,29 @@ static void odce8_t2_launch_cuda_imma_cfg(
     constexpr size_t kLut = odce8_t2_lut_bytes<TYPE, UseLdsPairLut>();
     constexpr size_t kSmem = (4 * BM * 72) + (BN * 72) + (4 * BM + BN) * sizeof(float) + kLut;
     static_assert(kSmem <= 65536, "SMEM exceeds 64 KiB limit");
-    static std::atomic<bool> attr_set[GGML_CUDA_MAX_DEVICES]{};
+    static std::atomic<int> attr_state[GGML_CUDA_MAX_DEVICES]{};
     if constexpr (kSmem > 48 * 1024) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
-            if (!attr_set[dev].load(std::memory_order_relaxed)) {
+            int st = attr_state[dev].load(std::memory_order_relaxed);
+            if (st == 0) {
                 const cudaError_t ae = cudaFuncSetAttribute(
                     reinterpret_cast<const void *>(k_odce8_t2_mul_mat_cuda_imma_tiled<TYPE, BM, BN, WM_TILES, WN_TILES, UseLdsPairLut>),
                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmem);
                 if (ae == cudaSuccess) {
-                    attr_set[dev].store(true, std::memory_order_relaxed);
+                    st = 1;
+                } else {
+                    (void) cudaGetLastError();
+                    st = -1;
                 }
+                attr_state[dev].store(st, std::memory_order_relaxed);
+            }
+            if (st < 0) {
+                if constexpr (UseLdsPairLut) {
+                    odce8_t2_launch_cuda_imma_cfg<TYPE, BM, BN, WM_TILES, WN_TILES, false>(
+                        W, x_q, x_sc, e12, dst, M, K, T, nsb, stream);
+                }
+                return;
             }
         }
     }
@@ -5502,10 +5571,10 @@ bool ggml_cuda_op_odce8_mul_mat_wmma(
     odce8_log_device_once(ctx);
     if ((src0->type == GGML_TYPE_ODCE8_QTIP25 || src0->type == GGML_TYPE_ODCE8_QTIP30) &&
         !odce8_stream_is_capturing(ctx.stream())) {
-        odce8_ensure_qtip_pair_luts(ctx.device);
+        odce8_ensure_qtip_pair_luts(ctx.device, ctx.stream());
     }
     if (src0->type == GGML_TYPE_ODCE8_E8P12 && !odce8_stream_is_capturing(ctx.stream())) {
-        odce8_ensure_e8p12_const(ctx.device);
+        odce8_ensure_e8p12_const(ctx.device, ctx.stream());
     }
     if (odce8_is_tier2_type(src0->type)) {
         const int K = (int) src0->ne[0];
@@ -6607,9 +6676,10 @@ void ggml_cuda_op_odce8_moe_gate_up(ggml_backend_cuda_context & ctx, ggml_tensor
     const ggml_tensor * ids   = dst->src[3];
     const ggml_tensor * g2    = dst->src[4];
     const ggml_tensor * u2    = dst->src[5];
-    if (g3->type == GGML_TYPE_ODCE8_QTIP25 || u3->type == GGML_TYPE_ODCE8_QTIP25 ||
-        (g2 && g2->type == GGML_TYPE_ODCE8_QTIP25) || (u2 && u2->type == GGML_TYPE_ODCE8_QTIP25)) {
-        odce8_ensure_qtip_pair_luts(ctx.device);
+    if ((g3->type == GGML_TYPE_ODCE8_QTIP25 || u3->type == GGML_TYPE_ODCE8_QTIP25 ||
+        (g2 && g2->type == GGML_TYPE_ODCE8_QTIP25) || (u2 && u2->type == GGML_TYPE_ODCE8_QTIP25)) &&
+        !odce8_stream_is_capturing(ctx.stream())) {
+        odce8_ensure_qtip_pair_luts(ctx.device, ctx.stream());
     }
 
     const bool any_t2 = odce8_is_tier2_type(g3->type) || odce8_is_tier2_type(u3->type) ||
@@ -6951,8 +7021,9 @@ void ggml_cuda_op_odce8_moe_down_accum(ggml_backend_cuda_context & ctx, ggml_ten
     const ggml_tensor * ids     = dst->src[2];
     const ggml_tensor * weights = dst->src[3];
     const ggml_tensor * d2      = dst->src[4];
-    if (d3->type == GGML_TYPE_ODCE8_QTIP25 || (d2 && d2->type == GGML_TYPE_ODCE8_QTIP25)) {
-        odce8_ensure_qtip_pair_luts(ctx.device);
+    if ((d3->type == GGML_TYPE_ODCE8_QTIP25 || (d2 && d2->type == GGML_TYPE_ODCE8_QTIP25)) &&
+        !odce8_stream_is_capturing(ctx.stream())) {
+        odce8_ensure_qtip_pair_luts(ctx.device, ctx.stream());
     }
 
     const bool any_t2 = odce8_is_tier2_type(d3->type) || (d2 && odce8_is_tier2_type(d2->type));
@@ -7445,7 +7516,7 @@ static inline void odce8_launch_q4g64_rb4(
     if (rows <= 0 || T <= 0) return;
     const int n_grp = K >> 6;
     for (int t0 = 0; t0 < T; ) {
-        const int nt = min(4, T - t0);
+        const int nt = std::min(4, T - t0);
         const int8_t * xqt = x_q + (size_t) t0 * K;
         const float  * xst = x_sc + (size_t) t0 * n_grp;
         float        * ot  = out + (size_t) t0 * out_stride;
@@ -7478,7 +7549,7 @@ static inline void odce8_launch_q8_0_rb4(
     if (rows <= 0 || T <= 0) return;
     const int n_grp = K >> 6;
     for (int t0 = 0; t0 < T; ) {
-        const int nt = min(4, T - t0);
+        const int nt = std::min(4, T - t0);
         const int8_t * xqt = x_q + (size_t) t0 * K;
         const float  * xst = x_sc + (size_t) t0 * n_grp;
         float        * ot  = out + (size_t) t0 * out_stride;
