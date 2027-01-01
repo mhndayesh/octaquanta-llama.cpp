@@ -359,7 +359,8 @@ void ggml_cuda_odce8_invalidate_range(int device, const void * base, size_t size
             ++it;
         }
     }
-    if (freed_any && prev_dev >= 0 && prev_dev != device) {
+    const int phys_dev = ggml_cuda_info().devices[device].physical_device;
+    if (freed_any && prev_dev >= 0 && prev_dev != phys_dev) {
         (void) cudaSetDevice(prev_dev);
     }
     if (map.empty()) {
