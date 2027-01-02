@@ -1472,7 +1472,7 @@ static inline float odce8_dot_f32_simd(const float * GGML_RESTRICT a, const floa
     float s = _mm_cvtss_f32(lo);
     for (; j < n; ++j) s += a[j] * b[j];
     return s;
-#elif defined(__ARM_NEON)
+#elif defined(__ARM_NEON) && defined(__aarch64__)
     float32x4_t acc0 = vdupq_n_f32(0.0f);
     float32x4_t acc1 = vdupq_n_f32(0.0f);
     int j = 0;
