@@ -174,6 +174,13 @@ static inline uint32_t odce8_qtip_hash(uint32_t u) {
     return h;
 }
 
+static inline int odce8_qtip_half_lut_i8(uint32_t idx) {
+    const bool neg = (idx >= 128u);
+    const uint32_t j = neg ? (255u - idx) : idx;
+    const int v = int(QTIP_LUT[j]);
+    return neg ? -v : v;
+}
+
 template <int K>
 static inline void odce8_dec_qtip(const uint8_t * pl, int lane, float out8[8]) {
     uint32_t e[6];
@@ -216,8 +223,8 @@ static inline void odce8_dec_qtip(const uint8_t * pl, int lane, float out8[8]) {
     for (int s = 0; s < 4; ++s) {
         const uint32_t prev_s = ((e[s] << K) | e[s + 1]) & 0xFFu;
         const uint32_t h = odce8_qtip_hash((prev_s << K) | e[s + 2]);
-        out8[2 * s + 0] = float(QTIP_LUT[h & 0xFFu]);
-        out8[2 * s + 1] = float(QTIP_LUT[(h >> 8) & 0xFFu]);
+        out8[2 * s + 0] = float(odce8_qtip_half_lut_i8(h & 0xFFu));
+        out8[2 * s + 1] = float(odce8_qtip_half_lut_i8((h >> 8) & 0xFFu));
     }
 }
 
@@ -284,8 +291,8 @@ static inline void odce8_launch_mm_common(
         const size_t gx = (M + 31) / 32;
         const size_t gy = (T + 31) / 32;
         q->submit([&](sycl::handler & cgh) {
-            sycl::local_accessor<float, 1> sa(sycl::range<1>(32 * 64), cgh);
-            sycl::local_accessor<float, 1> sb(sycl::range<1>(32 * 64), cgh);
+            sycl::local_accessor<float, 1> sa(sycl::range<1>(32 * 68), cgh);
+            sycl::local_accessor<float, 1> sb(sycl::range<1>(32 * 68), cgh);
             cgh.parallel_for(
                 sycl::nd_range<2>(sycl::range<2>(gy, gx * 256), sycl::range<2>(1, 256)),
                 [=](sycl::nd_item<2> item) {
@@ -315,21 +322,21 @@ static inline void odce8_launch_mm_common(
                                 else if (type_id == 48) odce8_dec_qtip<5>(pl, lane, w8);
                                 else if (type_id == 49) odce8_dec_qtip<6>(pl, lane, w8);
                                 else                    odce8_dec_s4k(pl, lane, w8);
-                                for (int j = 0; j < 8; ++j) sa[r_l * 64 + c_l * 8 + j] = w8[j] * eff;
+                                for (int j = 0; j < 8; ++j) sa[r_l * 68 + c_l * 8 + j] = w8[j] * eff;
                             } else {
-                                for (int j = 0; j < 8; ++j) sa[r_l * 64 + c_l * 8 + j] = 0.0f;
+                                for (int j = 0; j < 8; ++j) sa[r_l * 68 + c_l * 8 + j] = 0.0f;
                             }
                             const int gt = t_base + r_l;
                             if (gt < T) {
                                 const float * xr = reinterpret_cast<const float *>(reinterpret_cast<const uint8_t *>(src1) + size_t(gt) * nb11) + sb_i * 256 + g * 64 + c_l * 8;
-                                for (int j = 0; j < 8; ++j) sb[r_l * 64 + c_l * 8 + j] = xr[j];
+                                for (int j = 0; j < 8; ++j) sb[r_l * 68 + c_l * 8 + j] = xr[j];
                             } else {
-                                for (int j = 0; j < 8; ++j) sb[r_l * 64 + c_l * 8 + j] = 0.0f;
+                                for (int j = 0; j < 8; ++j) sb[r_l * 68 + c_l * 8 + j] = 0.0f;
                             }
                             item.barrier(sycl::access::fence_space::local_space);
                             for (int k = 0; k < 64; ++k) {
-                                const float av = sa[rr * 64 + k];
-                                for (int j = 0; j < 4; ++j) acc[j] = sycl::fma(av, sb[(cc * 4 + j) * 64 + k], acc[j]);
+                                const float av = sa[rr * 68 + k];
+                                for (int j = 0; j < 4; ++j) acc[j] = sycl::fma(av, sb[(cc * 4 + j) * 68 + k], acc[j]);
                             }
                             item.barrier(sycl::access::fence_space::local_space);
                         }

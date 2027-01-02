@@ -1191,6 +1191,9 @@ struct llm_graph_context {
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
+    // Per-graph forward RHT dedup cache keyed by (input_tensor, signs_tensor, block_size)
+    mutable std::map<std::pair<const ggml_tensor *, std::pair<const ggml_tensor *, int32_t>>, ggml_tensor *> odce8_rht_cache;
+
     const llm_graph_cb & cb_func;
 
     llm_graph_result * res;

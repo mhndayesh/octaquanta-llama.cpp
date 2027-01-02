@@ -12057,6 +12057,68 @@ static void odce8_rht_row_b256_cpu(const float * src, float * dst, const int8_t 
         } else {
             memcpy(buf, sb, 256 * sizeof(float));
         }
+#if defined(__AVX2__)
+        for (int step = 1; step < 8; step <<= 1) {
+            for (int j = 0; j < 256; j += step << 1) {
+                for (int k = 0; k < step; ++k) {
+                    const float a = buf[j + k];
+                    const float c = buf[j + k + step];
+                    buf[j + k] = a + c;
+                    buf[j + k + step] = a - c;
+                }
+            }
+        }
+        for (int step = 8; step < 256; step <<= 1) {
+            for (int j = 0; j < 256; j += step << 1) {
+                for (int k = 0; k < step; k += 8) {
+                    const __m256 a = _mm256_loadu_ps(buf + j + k);
+                    const __m256 c = _mm256_loadu_ps(buf + j + k + step);
+                    _mm256_storeu_ps(buf + j + k,        _mm256_add_ps(a, c));
+                    _mm256_storeu_ps(buf + j + k + step, _mm256_sub_ps(a, c));
+                }
+            }
+        }
+        const __m256 vsc = _mm256_set1_ps(0.0625f);
+        if (inv == 0) {
+            for (int i = 0; i < 256; i += 8) {
+                _mm256_storeu_ps(db + i, _mm256_mul_ps(_mm256_loadu_ps(buf + i), vsc));
+            }
+        } else {
+            for (int i = 0; i < 256; i += 8) {
+                const __m256 s8 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(sg + i))));
+                _mm256_storeu_ps(db + i, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(buf + i), vsc), s8));
+            }
+        }
+#elif defined(__ARM_NEON)
+        for (int step = 1; step < 4; step <<= 1) {
+            for (int j = 0; j < 256; j += step << 1) {
+                for (int k = 0; k < step; ++k) {
+                    const float a = buf[j + k];
+                    const float c = buf[j + k + step];
+                    buf[j + k] = a + c;
+                    buf[j + k + step] = a - c;
+                }
+            }
+        }
+        for (int step = 4; step < 256; step <<= 1) {
+            for (int j = 0; j < 256; j += step << 1) {
+                for (int k = 0; k < step; k += 4) {
+                    const float32x4_t a = vld1q_f32(buf + j + k);
+                    const float32x4_t c = vld1q_f32(buf + j + k + step);
+                    vst1q_f32(buf + j + k,        vaddq_f32(a, c));
+                    vst1q_f32(buf + j + k + step, vsubq_f32(a, c));
+                }
+            }
+        }
+        const float32x4_t vsc = vdupq_n_f32(0.0625f);
+        if (inv == 0) {
+            for (int i = 0; i < 256; i += 4) {
+                vst1q_f32(db + i, vmulq_f32(vld1q_f32(buf + i), vsc));
+            }
+        } else {
+            for (int i = 0; i < 256; ++i) db[i] = buf[i] * 0.0625f * (float) sg[i];
+        }
+#else
         for (int step = 1; step < 256; step <<= 1) {
             for (int j = 0; j < 256; j += step << 1) {
                 for (int k = 0; k < step; ++k) {
@@ -12072,6 +12134,7 @@ static void odce8_rht_row_b256_cpu(const float * src, float * dst, const int8_t 
         } else {
             for (int i = 0; i < 256; ++i) db[i] = buf[i] * 0.0625f * (float) sg[i];
         }
+#endif
     }
 }
 
@@ -12158,6 +12221,45 @@ static void odce8_dequant_row_any_cpu(ggml_type type, const void * row_ptr, floa
     }
 }
 
+static inline float odce8_dot_f32_cpu(const float * a, const float * b, int64_t n) {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int64_t j = 0;
+    for (; j + 16 <= n; j += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j),     _mm256_loadu_ps(b + j),     acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j + 8), _mm256_loadu_ps(b + j + 8), acc1);
+    }
+    for (; j + 8 <= n; j += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), _mm256_loadu_ps(b + j), acc0);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    __m128 hi = _mm256_extractf128_ps(acc0, 1);
+    __m128 lo = _mm256_castps256_ps128(acc0);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+    float s = _mm_cvtss_f32(lo);
+    for (; j < n; ++j) s += a[j] * b[j];
+    return s;
+#elif defined(__ARM_NEON)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int64_t j = 0;
+    for (; j + 8 <= n; j += 8) {
+        acc0 = vmlaq_f32(acc0, vld1q_f32(a + j),     vld1q_f32(b + j));
+        acc1 = vmlaq_f32(acc1, vld1q_f32(a + j + 4), vld1q_f32(b + j + 4));
+    }
+    float s = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; j < n; ++j) s += a[j] * b[j];
+    return s;
+#else
+    float s = 0.0f;
+    for (int64_t j = 0; j < n; ++j) s += a[j] * b[j];
+    return s;
+#endif
+}
+
 void ggml_compute_forward_odce8_moe_gate_up(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * g3 = dst->src[0];
     const ggml_tensor * u3 = dst->src[1];
@@ -12184,36 +12286,32 @@ void ggml_compute_forward_odce8_moe_gate_up(const ggml_compute_params * params, 
     const int32_t * ip = (const int32_t *) ids->data;
     float * go = (float *) dst->data;
     float * uo = go + KT * I;
+    // Partition over (idx, row) so ALL threads stay busy even when KT == 8 (T == 1, K == 8)
+    const int64_t total_rows = KT * I;
     std::vector<float> wr(H);
-    for (int64_t idx = params->ith; idx < KT; idx += params->nth) {
-        int64_t t = idx / K;
-        int64_t k = idx % K;
-        int32_t e = packed ? ip[t * (2 * K) + K + k] : ip[idx];
+    for (int64_t ir = params->ith; ir < total_rows; ir += params->nth) {
+        const int64_t idx = ir / I;
+        const int64_t r   = ir - idx * I;
+        const int64_t t   = idx / K;
+        const int64_t k   = idx - t * K;
+        const int32_t e   = packed ? ip[t * (2 * K) + K + k] : ip[idx];
         if (e < 0) {
-            for (int64_t r = 0; r < I; ++r) {
-                go[idx * I + r] = 0.0f;
-                uo[idx * I + r] = 0.0f;
-            }
+            go[ir] = 0.0f;
+            uo[ir] = 0.0f;
             continue;
         }
         const float * xt = xp + t * H;
-        for (int64_t r = 0; r < I; ++r) {
-            if (e < n_hot || !g2p) {
-                odce8_dequant_row_any_cpu(g3->type, g3p + ((size_t) e * I + r) * g3_row_bytes, wr.data(), H);
-                float ag = 0.0f; for (int64_t c = 0; c < H; ++c) ag += wr[c] * xt[c];
-                go[idx * I + r] = ag;
-                odce8_dequant_row_any_cpu(u3->type, u3p + ((size_t) e * I + r) * u3_row_bytes, wr.data(), H);
-                float au = 0.0f; for (int64_t c = 0; c < H; ++c) au += wr[c] * xt[c];
-                uo[idx * I + r] = au;
-            } else {
-                int32_t ec = e - (int32_t) n_hot;
-                odce8_dequant_row_any_cpu(g2->type, g2p + ((size_t) ec * I + r) * g2_row_bytes, wr.data(), H);
-                float ag = 0.0f; for (int64_t c = 0; c < H; ++c) ag += wr[c] * xt[c];
-                go[idx * I + r] = ag;
-                odce8_dequant_row_any_cpu(u2->type, u2p + ((size_t) ec * I + r) * u2_row_bytes, wr.data(), H);
-                float au = 0.0f; for (int64_t c = 0; c < H; ++c) au += wr[c] * xt[c];
-                uo[idx * I + r] = au;
-            }
+        if (e < n_hot || !g2p) {
+            odce8_dequant_row_any_cpu(g3->type, g3p + ((size_t) e * I + r) * g3_row_bytes, wr.data(), H);
+            go[ir] = odce8_dot_f32_cpu(wr.data(), xt, H);
+            odce8_dequant_row_any_cpu(u3->type, u3p + ((size_t) e * I + r) * u3_row_bytes, wr.data(), H);
+            uo[ir] = odce8_dot_f32_cpu(wr.data(), xt, H);
+        } else {
+            const int32_t ec = e - (int32_t) n_hot;
+            odce8_dequant_row_any_cpu(g2->type, g2p + ((size_t) ec * I + r) * g2_row_bytes, wr.data(), H);
+            go[ir] = odce8_dot_f32_cpu(wr.data(), xt, H);
+            odce8_dequant_row_any_cpu(u2->type, u2p + ((size_t) ec * I + r) * u2_row_bytes, wr.data(), H);
+            uo[ir] = odce8_dot_f32_cpu(wr.data(), xt, H);
         }
     }
 }
@@ -12254,8 +12352,7 @@ void ggml_compute_forward_odce8_moe_down_accum(const ggml_compute_params * param
                 int32_t ec = e - (int32_t) n_hot;
                 odce8_dequant_row_any_cpu(d2->type, d2p + ((size_t) ec * H + r) * row_bytes_2b, wr.data(), I);
             }
-            float dot = 0.0f;
-            for (int64_t c = 0; c < I; ++c) dot += wr[c] * ak[c];
+            const float dot = odce8_dot_f32_cpu(wr.data(), ak, I);
             acc += wk * dot;
         }
         out[t * H + r] = acc;

@@ -75,6 +75,18 @@ ggml_add_backend_library(ggml-hip
                         )
 
 target_compile_options(ggml-hip PRIVATE "-include" "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/device-pass.h")
+if (CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CXX_IS_HIPCC)
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("--offload-jobs=9" GGML_HIP_HAS_OFFLOAD_JOBS)
+    if (GGML_HIP_HAS_OFFLOAD_JOBS)
+        target_compile_options(ggml-hip PRIVATE "--offload-jobs=9")
+    else()
+        check_cxx_compiler_flag("-parallel-jobs=9" GGML_HIP_HAS_PARALLEL_JOBS)
+        if (GGML_HIP_HAS_PARALLEL_JOBS)
+            target_compile_options(ggml-hip PRIVATE "-parallel-jobs=9")
+        endif()
+    endif()
+endif()
 
 # TODO: do not use CUDA definitions for HIP
 if (NOT GGML_BACKEND_DL)

@@ -170,6 +170,21 @@ inline uint odce8_qtip_hash(uint u) {
     return h;
 }
 
+constant uint ODCE8_QTIP_HALF_LUT_U32[32] = {
+    0x9F999181u, 0xADAAA7A3u, 0xB5B3B1AFu, 0xBCBAB9B7u, 0xC1C0BFBDu, 0xC5C4C3C2u, 0xC9C8C7C7u, 0xCDCCCBCAu,
+    0xD0CFCFCEu, 0xD3D2D2D1u, 0xD6D5D5D4u, 0xD9D8D7D7u, 0xDBDBDAD9u, 0xDEDDDCDCu, 0xE0DFDFDEu, 0xE2E1E1E0u,
+    0xE4E4E3E3u, 0xE6E6E5E5u, 0xE8E8E7E7u, 0xEAEAE9E9u, 0xECECEBEBu, 0xEEEEEDEDu, 0xF0EFEFEFu, 0xF2F1F1F0u,
+    0xF4F3F3F2u, 0xF5F5F4F4u, 0xF7F7F6F6u, 0xF9F8F8F8u, 0xFBFAFAF9u, 0xFCFCFBFBu, 0xFEFEFDFDu, 0x00FFFFFEu,
+};
+
+inline int odce8_qtip_reglut_i8(uint idx, uint reg_word) {
+    const bool neg = (idx >= 128u);
+    const uint j = neg ? (255u - idx) : idx;
+    const uint w = simd_shuffle(reg_word, ushort(j >> 2));
+    const int v = int(char((w >> ((j & 3u) * 8u)) & 0xFFu));
+    return neg ? -v : v;
+}
+
 template <int K>
 inline void odce8_decode_qtip_f(device const uchar* pl, int lane, thread float* out8) {
     uint e[6];
@@ -217,6 +232,55 @@ inline void odce8_decode_qtip_f(device const uchar* pl, int lane, thread float* 
     }
 }
 
+// Simdgroup-uniform variant ONLY: simd_lane MUST be thread_index_in_simdgroup and all 32 lanes active.
+template <int K>
+inline void odce8_decode_qtip_reglut_f(device const uchar* pl, uint simd_lane, uint reg_word, thread float* out8) {
+    const int lane = int(simd_lane);
+    uint e[6];
+    if (K == 5) {
+        uint win;
+        if (lane == 0) {
+            const uint u = uint(pl[0]) | (uint(pl[1]) << 8) | (uint(pl[2]) << 16);
+            win = (u & 0xFFFFFu) << 10;
+        } else {
+            const int bit0 = lane * 20 - 10;
+            const int h0 = bit0 >> 4;
+            const int sh = bit0 & 15;
+            const uint w_lo = uint(pl[h0 * 2]) | (uint(pl[h0 * 2 + 1]) << 8) |
+                              (uint(pl[h0 * 2 + 2]) << 16) | (uint(pl[h0 * 2 + 3]) << 24);
+            if (sh <= 2) {
+                win = (w_lo >> sh) & 0x3FFFFFFFu;
+            } else {
+                const uint w_hi = uint(pl[h0 * 2 + 4]) | (uint(pl[h0 * 2 + 5]) << 8);
+                win = ((w_lo >> sh) | (w_hi << (32 - sh))) & 0x3FFFFFFFu;
+            }
+        }
+        for (int i = 0; i < 6; ++i) e[i] = (win >> (5 * i)) & 0x1Fu;
+    } else {
+        ulong win64;
+        if (lane == 0) {
+            const uint u = uint(pl[0]) | (uint(pl[1]) << 8) | (uint(pl[2]) << 16);
+            win64 = ulong(u & 0xFFFFFFu) << 12;
+        } else {
+            const int bit0 = lane * 24 - 12;
+            const int h0 = bit0 >> 4;
+            const int sh = bit0 & 15;
+            const ulong raw =
+                ulong(pl[h0 * 2]) | (ulong(pl[h0 * 2 + 1]) << 8) |
+                (ulong(pl[h0 * 2 + 2]) << 16) | (ulong(pl[h0 * 2 + 3]) << 24) |
+                (ulong(pl[h0 * 2 + 4]) << 32) | (ulong(pl[h0 * 2 + 5]) << 40);
+            win64 = raw >> sh;
+        }
+        for (int i = 0; i < 6; ++i) e[i] = uint((win64 >> (6 * i)) & 0x3Full);
+    }
+    for (int s = 0; s < 4; ++s) {
+        const uint prev_s = ((e[s] << K) | e[s + 1]) & 0xFFu;
+        const uint h = odce8_qtip_hash((prev_s << K) | e[s + 2]);
+        out8[2 * s + 0] = float(odce8_qtip_reglut_i8(h & 0xFFu, reg_word));
+        out8[2 * s + 1] = float(odce8_qtip_reglut_i8((h >> 8) & 0xFFu, reg_word));
+    }
+}
+
 inline void odce8_decode_s4k_f(device const uchar* pl, int lane, thread float* out8) {
     for (int i = 0; i < 4; ++i) {
         const uchar b = pl[lane * 4 + i];
@@ -236,9 +300,11 @@ inline float odce8_dot_sb_tier2(device const uchar* blk, int lane, int type_id, 
         const ushort pr = ushort(pl[lane * 2]) | (ushort(pl[lane * 2 + 1]) << 8);
         odce8_decode_e8p12_f(pr, w8);
     } else if (type_id == 48) {
-        odce8_decode_qtip_f<5>(pl, lane, w8);
+        const uint reg_word = ODCE8_QTIP_HALF_LUT_U32[lane & 31];
+        odce8_decode_qtip_reglut_f<5>(pl, uint(lane), reg_word, w8);
     } else if (type_id == 49) {
-        odce8_decode_qtip_f<6>(pl, lane, w8);
+        const uint reg_word = ODCE8_QTIP_HALF_LUT_U32[lane & 31];
+        odce8_decode_qtip_reglut_f<6>(pl, uint(lane), reg_word, w8);
     } else {
         odce8_decode_s4k_f(pl, lane, w8);
     }
@@ -338,8 +404,8 @@ inline void odce8_mm_t2_impl(
         uint3 tgpig,
         uint tid,
         uint sgid) {
-    threadgroup float sa[32][64];
-    threadgroup float sb[32][64];
+    threadgroup float sa[32][68];
+    threadgroup float sb[32][68];
     const int r_base = int(tgpig.x) * 32;
     const int t_base = int(tgpig.y) * 32;
     const int nsb = args.K >> 8;
@@ -396,9 +462,9 @@ inline void odce8_mm_t2_impl(
             for (int kk = 0; kk < 64; kk += 8) {
                 simdgroup_float8x8 ma[2], mb[2];
                 for (int mi = 0; mi < 2; ++mi)
-                    simdgroup_load(ma[mi], &sa[wm * 16 + mi * 8][kk], 64);
+                    simdgroup_load(ma[mi], &sa[wm * 16 + mi * 8][kk], 68);
                 for (int ni = 0; ni < 2; ++ni)
-                    simdgroup_load(mb[ni], &sb[wn * 16 + ni * 8][kk], 64, 0, true);
+                    simdgroup_load(mb[ni], &sb[wn * 16 + ni * 8][kk], 68, 0, true);
                 for (int mi = 0; mi < 2; ++mi)
                     for (int ni = 0; ni < 2; ++ni)
                         simdgroup_multiply_accumulate(acc[mi][ni], ma[mi], mb[ni], acc[mi][ni]);

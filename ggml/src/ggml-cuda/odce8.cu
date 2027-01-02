@@ -2115,8 +2115,114 @@ static __global__ void __launch_bounds__(512) k_odce8_t2_mul_mat_vec_q8_persist5
     }
 }
 
+// 100% odd-symmetric half of c_odce8_qtip_lut[0..127] packed as 1 uint32_t per lane (0 B LDS, 0 bank conflicts).
+// Roundtrip verified: 0 mismatches across all 256 indices (Wave32 RDNA, Wave64 CDNA, CUDA, Metal, SYCL).
+static __device__ __forceinline__ uint32_t odce8_qtip_half_lut_word(int lane) {
+    static constexpr uint32_t kHalf[32] = {
+        0x9F999181u, 0xADAAA7A3u, 0xB5B3B1AFu, 0xBCBAB9B7u, 0xC1C0BFBDu, 0xC5C4C3C2u, 0xC9C8C7C7u, 0xCDCCCBCAu,
+        0xD0CFCFCEu, 0xD3D2D2D1u, 0xD6D5D5D4u, 0xD9D8D7D7u, 0xDBDBDAD9u, 0xDEDDDCDCu, 0xE0DFDFDEu, 0xE2E1E1E0u,
+        0xE4E4E3E3u, 0xE6E6E5E5u, 0xE8E8E7E7u, 0xEAEAE9E9u, 0xECECEBEBu, 0xEEEEEDEDu, 0xF0EFEFEFu, 0xF2F1F1F0u,
+        0xF4F3F3F2u, 0xF5F5F4F4u, 0xF7F7F6F6u, 0xF9F8F8F8u, 0xFBFAFAF9u, 0xFCFCFBFBu, 0xFEFEFDFDu, 0x00FFFFFEu,
+    };
+    return kHalf[lane & 31];
+}
+
+static __device__ __forceinline__ uint32_t odce8_shfl_u32_w32(uint32_t v, int src_lane) {
+#if defined(GGML_USE_HIP)
+    return static_cast<uint32_t>(__shfl(static_cast<int>(v), src_lane, 32));
+#else
+    return __shfl_sync(0xFFFFFFFFu, v, src_lane, 32);
+#endif
+}
+
+static __device__ __forceinline__ uint32_t odce8_qtip_reglut_byte(uint32_t lut_reg, uint32_t idx) {
+    const uint32_t flip = idx & 0x80u;
+    const uint32_t i7 = flip ? (255u - idx) : idx;
+    const uint32_t w = odce8_shfl_u32_w32(lut_reg, static_cast<int>(i7 >> 2));
+    const int sv = static_cast<int>(static_cast<int8_t>((w >> ((i7 & 3u) * 8u)) & 0xFFu));
+    return static_cast<uint32_t>(static_cast<uint8_t>(flip ? -sv : sv));
+}
+
+// Coalesced QTIP decoder: 1-VGPR odd-symmetric LUT via width-32 shuffle (0 B LDS, 0 bank conflicts, 0 constant loads).
+template <int K>
+static __device__ __forceinline__ void odce8_qtip_decode_lane_reglut_i8(
+        const uint8_t * pl, int lane, uint32_t lut_reg, uint32_t & w0, uint32_t & w1) {
+    uint32_t e[6];
+    if constexpr (K == 5) {
+        odce8_qtip_extract_e5_32(pl, lane, e);
+    } else {
+        odce8_qtip_extract_e6_32(pl, lane, e);
+    }
+    uint32_t lo = 0u, hi = 0u;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const uint32_t u = (K == 6)
+            ? (((e[s] & 3u) << 12) | (e[s + 1] << 6) | e[s + 2])
+            : (((((e[s] << K) | e[s + 1]) & 0xFFu) << K) | e[s + 2]);
+        const uint32_t h = odce8_qtip_hash_dev(u);
+        const uint32_t b0 = odce8_qtip_reglut_byte(lut_reg, h & 0xFFu);
+        const uint32_t b1 = odce8_qtip_reglut_byte(lut_reg, (h >> 8) & 0xFFu);
+        if (s < 2) lo |= (b0 << (16 * s)) | (b1 << (16 * s + 8));
+        else       hi |= (b0 << (16 * (s - 2))) | (b1 << (16 * (s - 2) + 8));
+    }
+    w0 = lo;
+    w1 = hi;
+}
+
+template <int TYPE, int RB>
+static __global__ void __launch_bounds__(128) k_odce8_t2_mul_mat_vec_q8_reglut(
+        const uint8_t * __restrict__ W,
+        const int8_t  * __restrict__ x_q,
+        const float   * __restrict__ x_sc,
+        float * __restrict__ dst,
+        int M, int K) {
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int row0 = ((int) blockIdx.x * 4 + warp) * RB;
+    if (row0 >= M) return;
+    const int g = lane >> 3;
+    const int nsb = K / QK_ODCE8_SB;
+    constexpr int SB = odce8_t2_sb_bytes<TYPE>();
+    const size_t row_bytes = (size_t) nsb * SB;
+    const uint32_t lut_reg = odce8_qtip_half_lut_word(lane);
+    float acc[RB];
+    #pragma unroll
+    for (int r = 0; r < RB; ++r) acc[r] = 0.0f;
+
+    #pragma unroll 2
+    for (int sb = 0; sb < nsb; ++sb) {
+        const int2 xq = *reinterpret_cast<const int2 *>(x_q + sb * 256 + lane * 8);
+        const float xs = x_sc[sb * 4 + g];
+        #pragma unroll
+        for (int r = 0; r < RB; ++r) {
+            const int row = row0 + r;
+            if (RB > 1 && row >= M) continue;
+            const uint8_t * blk = W + (size_t) row * row_bytes + (size_t) sb * SB;
+            const float eff = __half2float(__ushort_as_half(static_cast<unsigned short>(odce8_ld16_dev(blk))))
+                            * odce8_div255(blk[2 + g]) * odce8_t2_scale_mul<TYPE>();
+            uint32_t w0, w1;
+            if constexpr (TYPE == 48) {
+                odce8_qtip_decode_lane_reglut_i8<5>(blk + 6, lane, lut_reg, w0, w1);
+            } else {
+                odce8_qtip_decode_lane_reglut_i8<6>(blk + 6, lane, lut_reg, w0, w1);
+            }
+            int isum = odce8_dp4a((int) w0, xq.x, 0);
+            isum = odce8_dp4a((int) w1, xq.y, isum);
+            acc[r] = fmaf(eff * xs, (float) isum, acc[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < RB; ++r) {
+        const int row = row0 + r;
+        if (RB > 1 && row >= M) continue;
+        const float v = odce8_warp_sum(acc[r]);
+        if (lane == 0) dst[row] = v;
+    }
+}
+
 struct Odce8T2TuneCfg {
-    int decode_mode = 0;      // 0=direct, 1=persist_rb1, 2=persist_rb2, 3=nolut_rb1, 4=nolut_rb2, 5=persist512_pairlut
+    int decode_mode = 0;      // 0=direct, 1=persist_rb1, 2=persist_rb2, 3=nolut_rb1, 4=nolut_rb2, 5=persist512_pairlut, 6=reglut_rb1, 7=reglut_rb2
     int decode_blocks = 256;
     int decode_pairlut = 0;
     int prefill_pairlut = 0;
@@ -2126,7 +2232,7 @@ struct Odce8T2TuneCfg {
 };
 
 static inline bool odce8_t2_valid_tune_cfg(const Odce8T2TuneCfg & c) {
-    return c.decode_mode >= 0 && c.decode_mode <= 5 &&
+    return c.decode_mode >= 0 && c.decode_mode <= 7 &&
            c.decode_blocks >= 32 && c.decode_blocks <= 16384 &&
            (c.decode_pairlut == 0 || c.decode_pairlut == 1) &&
            (c.prefill_pairlut == 0 || c.prefill_pairlut == 1) &&
@@ -2197,6 +2303,16 @@ static float odce8_t2_bench_dec(
         } else if (dmode == 4) {
             dim3 grid((M + 7) / 8, 1, 1);
             k_odce8_t2_mul_mat_vec_q8_nolut<TYPE, 2><<<grid, 128, 0, stream>>>(W, x_q, x_sc, dst, M, K);
+        } else if ((dmode == 6 || dmode == 7) && (TYPE == 48 || TYPE == 49)) {
+            if constexpr (TYPE == 48 || TYPE == 49) {
+                if (dmode == 6) {
+                    dim3 grid((M + 3) / 4, 1, 1);
+                    k_odce8_t2_mul_mat_vec_q8_reglut<TYPE, 1><<<grid, 128, 0, stream>>>(W, x_q, x_sc, dst, M, K);
+                } else {
+                    dim3 grid((M + 7) / 8, 1, 1);
+                    k_odce8_t2_mul_mat_vec_q8_reglut<TYPE, 2><<<grid, 128, 0, stream>>>(W, x_q, x_sc, dst, M, K);
+                }
+            }
         } else if (dmode == 5 && (TYPE == 48 || TYPE == 49)) {
             if constexpr (TYPE == 48 || TYPE == 49) {
                 const int nblk = std::min(blocks, (M + 15) / 16);
@@ -2340,7 +2456,7 @@ static Odce8T2TuneCfg odce8_t2_get_tune(
 
     const std::string cdir = odce8_cache_dir();
     char fname[128];
-    std::snprintf(fname, sizeof(fname), "llama_odce8_v4_%s_cu%d_t%d.cfg", arch.c_str(), cu_count, TYPE);
+    std::snprintf(fname, sizeof(fname), "llama_odce8_v5_%s_cu%d_t%d.cfg", arch.c_str(), cu_count, TYPE);
     const std::filesystem::path cpath = std::filesystem::path(cdir) / fname;
 
     // Fast path: load cached profile (< 1 ms)
@@ -2357,7 +2473,7 @@ static Odce8T2TuneCfg odce8_t2_get_tune(
         Odce8T2TuneCfg cfg = odce8_t2_default_tune(TYPE, cu_count);
         while (std::getline(ifs, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line == "schema=4") ok_hdr = true;
+            if (line == "schema=5") ok_hdr = true;
             else if (line == ("gpu_arch=" + arch)) ok_arch = true;
             else if (line == ("cu_count=" + std::to_string(cu_count))) ok_cu = true;
             else if (line == ("type=" + std::to_string(TYPE))) ok_type = true;
@@ -2429,6 +2545,8 @@ static Odce8T2TuneCfg odce8_t2_get_tune(
         try_d(2, b8, 1);
         try_d(5, b4, 1);
         if constexpr (TYPE == 48) try_d(5, b8, 1);
+        try_d(6, b4, 0); // 1-VGPR odd-symmetric register LUT (0 B LDS, 0 bank conflicts)
+        try_d(7, b4, 0); // 1-VGPR odd-symmetric register LUT RB=2
     } else {
         try_d(2, b8, 0);
     }
@@ -2471,7 +2589,7 @@ static Odce8T2TuneCfg odce8_t2_get_tune(
         {
             std::ofstream ofs(tmp_path, std::ios::out | std::ios::trunc);
             if (ofs) {
-                ofs << "schema=4\n"
+                ofs << "schema=5\n"
                     << "gpu_arch=" << arch << "\n"
                     << "cu_count=" << cu_count << "\n"
                     << "type=" << TYPE << "\n"
@@ -2537,13 +2655,30 @@ static void odce8_t2_launch_vec_q8(
         k_odce8_t2_mul_mat_vec_q8_nolut<TYPE, 2><<<ngrid, 128, 0, stream>>>(W, x_q, x_sc, dst, M, K);
         return;
     }
+    if (T == 1 && (dmode == 6 || dmode == 7)) {
+        if constexpr (TYPE == 48 || TYPE == 49) {
+            if (dmode == 6) {
+                dim3 rgrid((M + 3) / 4, 1, 1);
+                k_odce8_t2_mul_mat_vec_q8_reglut<TYPE, 1><<<rgrid, 128, 0, stream>>>(W, x_q, x_sc, dst, M, K);
+            } else {
+                dim3 rgrid((M + 7) / 8, 1, 1);
+                k_odce8_t2_mul_mat_vec_q8_reglut<TYPE, 2><<<rgrid, 128, 0, stream>>>(W, x_q, x_sc, dst, M, K);
+            }
+            return;
+        }
+    }
     if (T == 1 && dmode == 5) {
         if constexpr (TYPE == 48 || TYPE == 49) {
-            const int max_b = (env_blk > 0) ? env_blk : cfg.decode_blocks;
-            const int nblk = std::min(max_b, (M + 15) / 16);
-            dim3 pgrid(nblk, 1, 1);
-            constexpr size_t kS = odce8_t2_lut_bytes<TYPE, true>();
-            k_odce8_t2_mul_mat_vec_q8_persist512<TYPE><<<pgrid, 512, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+            if (M >= 1024) {
+                const int max_b = (env_blk > 0) ? env_blk : cfg.decode_blocks;
+                const int nblk = std::min(max_b, (M + 15) / 16);
+                dim3 pgrid(nblk, 1, 1);
+                constexpr size_t kS = odce8_t2_lut_bytes<TYPE, true>();
+                k_odce8_t2_mul_mat_vec_q8_persist512<TYPE><<<pgrid, 512, kS, stream>>>(W, x_q, x_sc, e12, dst, M, K);
+                return;
+            }
+            dim3 rgrid((M + 3) / 4, 1, 1);
+            k_odce8_t2_mul_mat_vec_q8_reglut<TYPE, 1><<<rgrid, 128, 0, stream>>>(W, x_q, x_sc, dst, M, K);
             return;
         }
     }

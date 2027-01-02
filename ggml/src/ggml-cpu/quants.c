@@ -1449,7 +1449,46 @@ void quantize_row_iq4_xs(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
     quantize_iq4_xs(x, y, 1, k, NULL);
 }
 
-// ============================ ODC-E8 Voronoi lattice CPU vec_dot (universal fallback)
+// ============================ ODC-E8 Voronoi lattice CPU vec_dot (AVX2/NEON + scalar fallback)
+
+static inline float odce8_dot_f32_simd(const float * GGML_RESTRICT a, const float * GGML_RESTRICT b, int n) {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int j = 0;
+    for (; j + 16 <= n; j += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j),     _mm256_loadu_ps(b + j),     acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j + 8), _mm256_loadu_ps(b + j + 8), acc1);
+    }
+    for (; j + 8 <= n; j += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), _mm256_loadu_ps(b + j), acc0);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    __m128 hi = _mm256_extractf128_ps(acc0, 1);
+    __m128 lo = _mm256_castps256_ps128(acc0);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+    float s = _mm_cvtss_f32(lo);
+    for (; j < n; ++j) s += a[j] * b[j];
+    return s;
+#elif defined(__ARM_NEON)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int j = 0;
+    for (; j + 8 <= n; j += 8) {
+        acc0 = vmlaq_f32(acc0, vld1q_f32(a + j),     vld1q_f32(b + j));
+        acc1 = vmlaq_f32(acc1, vld1q_f32(a + j + 4), vld1q_f32(b + j + 4));
+    }
+    float s = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; j < n; ++j) s += a[j] * b[j];
+    return s;
+#else
+    float s = 0.0f;
+    for (int j = 0; j < n; ++j) s += a[j] * b[j];
+    return s;
+#endif
+}
 
 void ggml_vec_dot_odce8_3b_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
@@ -1464,10 +1503,7 @@ void ggml_vec_dot_odce8_3b_f32(int n, float * GGML_RESTRICT s, size_t bs, const 
     float sumf = 0.0f;
     for (int b = 0; b < nb; ++b) {
         dequantize_row_odce8_3b(x + b, tmp, QK_ODCE8);
-        const float * yb = y + (size_t) b * QK_ODCE8;
-        for (int j = 0; j < QK_ODCE8; ++j) {
-            sumf += tmp[j] * yb[j];
-        }
+        sumf += odce8_dot_f32_simd(tmp, y + (size_t) b * QK_ODCE8, QK_ODCE8);
     }
     *s = sumf;
 }
@@ -1485,10 +1521,7 @@ void ggml_vec_dot_odce8_2b_f32(int n, float * GGML_RESTRICT s, size_t bs, const 
     float sumf = 0.0f;
     for (int b = 0; b < nb; ++b) {
         dequantize_row_odce8_2b(x + b, tmp, QK_ODCE8);
-        const float * yb = y + (size_t) b * QK_ODCE8;
-        for (int j = 0; j < QK_ODCE8; ++j) {
-            sumf += tmp[j] * yb[j];
-        }
+        sumf += odce8_dot_f32_simd(tmp, y + (size_t) b * QK_ODCE8, QK_ODCE8);
     }
     *s = sumf;
 }
@@ -1506,10 +1539,7 @@ void ggml_vec_dot_odce8_3b_128_f32(int n, float * GGML_RESTRICT s, size_t bs, co
     float sumf = 0.0f;
     for (int b = 0; b < nb; ++b) {
         dequantize_row_odce8_3b_128(x + b, tmp, QK_ODCE8_128);
-        const float * yb = y + (size_t) b * QK_ODCE8_128;
-        for (int j = 0; j < QK_ODCE8_128; ++j) {
-            sumf += tmp[j] * yb[j];
-        }
+        sumf += odce8_dot_f32_simd(tmp, y + (size_t) b * QK_ODCE8_128, QK_ODCE8_128);
     }
     *s = sumf;
 }
@@ -1523,8 +1553,7 @@ void ggml_vec_dot_odce8_e8p12_f32(int n, float * GGML_RESTRICT s, size_t bs, con
     float sumf = 0.0f;
     for (int b = 0; b < nb; ++b) {
         dequantize_row_odce8_e8p12(x + b, tmp, QK_ODCE8_SB);
-        const float * yb = y + (size_t) b * QK_ODCE8_SB;
-        for (int j = 0; j < QK_ODCE8_SB; ++j) sumf += tmp[j] * yb[j];
+        sumf += odce8_dot_f32_simd(tmp, y + (size_t) b * QK_ODCE8_SB, QK_ODCE8_SB);
     }
     *s = sumf;
 }
@@ -1538,8 +1567,7 @@ void ggml_vec_dot_odce8_qtip25_f32(int n, float * GGML_RESTRICT s, size_t bs, co
     float sumf = 0.0f;
     for (int b = 0; b < nb; ++b) {
         dequantize_row_odce8_qtip25(x + b, tmp, QK_ODCE8_SB);
-        const float * yb = y + (size_t) b * QK_ODCE8_SB;
-        for (int j = 0; j < QK_ODCE8_SB; ++j) sumf += tmp[j] * yb[j];
+        sumf += odce8_dot_f32_simd(tmp, y + (size_t) b * QK_ODCE8_SB, QK_ODCE8_SB);
     }
     *s = sumf;
 }
@@ -1553,8 +1581,7 @@ void ggml_vec_dot_odce8_qtip30_f32(int n, float * GGML_RESTRICT s, size_t bs, co
     float sumf = 0.0f;
     for (int b = 0; b < nb; ++b) {
         dequantize_row_odce8_qtip30(x + b, tmp, QK_ODCE8_SB);
-        const float * yb = y + (size_t) b * QK_ODCE8_SB;
-        for (int j = 0; j < QK_ODCE8_SB; ++j) sumf += tmp[j] * yb[j];
+        sumf += odce8_dot_f32_simd(tmp, y + (size_t) b * QK_ODCE8_SB, QK_ODCE8_SB);
     }
     *s = sumf;
 }
@@ -1568,8 +1595,7 @@ void ggml_vec_dot_odce8_s4k_f32(int n, float * GGML_RESTRICT s, size_t bs, const
     float sumf = 0.0f;
     for (int b = 0; b < nb; ++b) {
         dequantize_row_odce8_s4k(x + b, tmp, QK_ODCE8_SB);
-        const float * yb = y + (size_t) b * QK_ODCE8_SB;
-        for (int j = 0; j < QK_ODCE8_SB; ++j) sumf += tmp[j] * yb[j];
+        sumf += odce8_dot_f32_simd(tmp, y + (size_t) b * QK_ODCE8_SB, QK_ODCE8_SB);
     }
     *s = sumf;
 }

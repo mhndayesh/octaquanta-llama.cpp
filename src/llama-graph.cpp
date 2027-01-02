@@ -1929,8 +1929,16 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         ggml_tensor * s_in  = model.get_odce8_rht_signs(w->ne[0], w);
         ggml_tensor * s_out = model.get_odce8_rht_signs(w->ne[1], w);
         GGML_ASSERT(s_in != nullptr && s_out != nullptr);
+        const auto rht_key = std::make_pair(cur, std::make_pair(s_in, model.odce8_rht_block_size));
+        auto it_rht = odce8_rht_cache.find(rht_key);
         ggml_tensor * cur_c   = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
-        ggml_tensor * cur_rot = ggml_odce8_rht_ext(ctx0, cur_c, s_in, 0, model.odce8_rht_block_size);
+        ggml_tensor * cur_rot = nullptr;
+        if (it_rht != odce8_rht_cache.end()) {
+            cur_rot = it_rht->second;
+        } else {
+            cur_rot = ggml_odce8_rht_ext(ctx0, cur_c, s_in, 0, model.odce8_rht_block_size);
+            odce8_rht_cache.emplace(rht_key, cur_rot);
+        }
         ggml_tensor * y_rot   = ggml_mul_mat(ctx0, w, cur_rot);
         const ggml_tensor * w_base = w->view_src ? w->view_src : w;
         auto it_h = model.odce8_hsvd.find(w_base);
@@ -2573,8 +2581,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * logits_f = build_lora_mm(gate_inp, cur);
             ggml_tensor * logits_c = ggml_is_contiguous(logits_f) ? logits_f : ggml_cont(ctx0, logits_f);
             ggml_tensor * rw       = ggml_odce8_moe_router(ctx0, logits_c, (int32_t) n_expert_used);
-            ggml_tensor * cur_c    = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
-            ggml_tensor * cur_rot  = (odce8_cur_rot_in && model.odce8_rht_block_size == 0) ? odce8_cur_rot_in : ggml_odce8_rht_ext(ctx0, cur_c, s_h, 0, model.odce8_rht_block_size);
+            const auto rht_key = std::make_pair(cur, std::make_pair(s_h, model.odce8_rht_block_size));
+            auto it_rht = odce8_rht_cache.find(rht_key);
+            ggml_tensor * cur_rot = nullptr;
+            if (it_rht != odce8_rht_cache.end()) {
+                cur_rot = it_rht->second;
+            } else if (odce8_cur_rot_in && model.odce8_rht_block_size == 0) {
+                cur_rot = odce8_cur_rot_in;
+                odce8_rht_cache.emplace(rht_key, cur_rot);
+            } else {
+                ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+                cur_rot = ggml_odce8_rht_ext(ctx0, cur_c, s_h, 0, model.odce8_rht_block_size);
+                odce8_rht_cache.emplace(rht_key, cur_rot);
+            }
             ggml_tensor * gu_rot   = ggml_odce8_moe_gate_up(ctx0,
                     gate_exps, up_exps, cur_rot, rw, find_2b(gate_exps), find_2b(up_exps));
             ggml_tensor * act_rot  = ggml_odce8_rht_act_rht(ctx0, gu_rot, s_i, model.odce8_rht_block_size, odce8_act_type);

@@ -2961,6 +2961,7 @@ void dequantize_row_odce8_e8p12(const block_odce8_e8p12 * GGML_RESTRICT x, float
 static void dequantize_row_odce8_qtip_impl(const uint8_t * raw, int sb_bytes, int K, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_ODCE8_SB == 0);
     const int64_t nb = k / QK_ODCE8_SB;
+    const uint32_t mask_k = (1u << K) - 1u;
     for (int64_t b = 0; b < nb; ++b) {
         const uint8_t * blk = raw + (size_t) b * (size_t) sb_bytes;
         ggml_half dh;
@@ -2968,15 +2969,22 @@ static void dequantize_row_odce8_qtip_impl(const uint8_t * raw, int sb_bytes, in
         const float d = GGML_FP16_TO_FP32(dh);
         const uint8_t * sub = blk + 2;
         const uint8_t * pl = blk + 6;
-        for (int t = 0; t < 128; ++t) {
-            const float eff = d * ((float) sub[t >> 5] / 255.0f);
-            const uint32_t e0 = odce8_qtip_edge_cpu(pl, K, t - 2);
-            const uint32_t e1 = odce8_qtip_edge_cpu(pl, K, t - 1);
-            const uint32_t e2 = odce8_qtip_edge_cpu(pl, K, t);
-            const uint32_t u = ((((e0 << K) | e1) & 0xFFu) << K) | e2;
-            const uint32_t h = odce8_qtip_hash_cpu(u);
-            y[b * QK_ODCE8_SB + 2 * t + 0] = (float) g_odce8_qtip_lut[h & 0xFFu] * eff;
-            y[b * QK_ODCE8_SB + 2 * t + 1] = (float) g_odce8_qtip_lut[(h >> 8) & 0xFFu] * eff;
+        uint32_t e0 = 0u, e1 = 0u;
+        float * yo = y + b * QK_ODCE8_SB;
+        // Single-pass sliding edge decode: 128 edge extracts/sb instead of 384 (3x fewer bit-window loads)
+        for (int g = 0; g < 4; ++g) {
+            const float eff = d * ((float) sub[g] / 255.0f);
+            const int t_base = g * 32;
+            for (int r = 0; r < 32; ++r) {
+                const int t = t_base + r;
+                const uint32_t e2 = odce8_qtip_edge_cpu(pl, K, t) & mask_k;
+                const uint32_t u = ((((e0 << K) | e1) & 0xFFu) << K) | e2;
+                const uint32_t h = odce8_qtip_hash_cpu(u);
+                yo[2 * t + 0] = (float) g_odce8_qtip_lut[h & 0xFFu] * eff;
+                yo[2 * t + 1] = (float) g_odce8_qtip_lut[(h >> 8) & 0xFFu] * eff;
+                e0 = e1;
+                e1 = e2;
+            }
         }
     }
 }
