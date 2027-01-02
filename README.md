@@ -46,6 +46,8 @@ Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT
 | **`muse15_qtip25`** | `9.42` (`-5.18`) | `7.2505` | `1,023.3 / 28.6` | `1,524.4 / 27.4` |
 | **`muse15_e8p12`** | **`7.96`** (`-6.64`) | `8.0740` | **`1,247.1 / 42.4`** (`+12.5%` vs Meta) | `1,850.3 / 41.9` (`+34.2%` vs Meta) |
 
+> **`T-040` / `T-041` (`v0.5.4`) Lossless Speedup Stack & Portability Fixes:** Adds per-graph `odce8_rht_cache` dedup, 1-VGPR odd-symmetric `QTIP` `reglut` (`dmode=6/7`, AutoTune `v5`, `llama_odce8_v5_*.cfg`), single-pass sliding QTIP edge decode + AVX2+FMA/NEON `vec_dot`/FWHT-256/`KT*I` MoE (`e8p12` 28t CPU `pp64` `34.96 → 39.19`, `tg16` **`0.35 → 0.70`, `2.00×`**), `32×68` Metal/SYCL tiled GEMM padding, file-scope `__constant__` QTIP half-LUT for strict `nvcc`, and `__aarch64__` guard on `vaddvq_f32`. Post-CR RX 9070 XT GPU 0: `e8p12` **`1,252.2 / 42.7`**, `s4k` `1,178.5 / 37.1`, `qtip30` `1,039.5 / 29.3` (`+3.3%` pp), `qtip_mix` `1,046.6 / 28.9`, `qtip25` `1,048.9 / 28.6` (`+3.2%` pp).
+
 ![Muse-Glimmer-1.5-30B Size & Quality vs. Meta BF16 and INT4-Q4_K](docs/assets/muse15_quality_vs_size.png)
 
 ![octaquanta-llama.cpp Muse-Glimmer-1.5-30B Speed vs. Meta INT4-Q4_K](docs/assets/muse15_llamacpp_speed.png)
@@ -86,10 +88,10 @@ Works generically for **Dense (`llama`, `mistral`, `qwen2`, `smollm3`, `qwen3`, 
 
 ### 1-Click Prebuilt Download (Windows) & Auto-Detect Launcher
 
-No compiler needed on Windows: download the latest zip from **[GitHub Releases (`v0.5.1`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.5.1)**, extract it, and double-click **`Start-OctaQuanta-Chat.bat`**:
+No compiler needed on Windows: download the latest zip from **[GitHub Releases (`v0.5.4`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.5.4)**, extract it, and double-click **`Start-OctaQuanta-Chat.bat`**:
 
-- **`octaquanta-llama-v0.5.1-win-x64-rocm-rdna234.zip`** — 9-arch AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`) with bundled ROCm runtime DLLs + built-in CPU (AVX2) fallback
-- **`octaquanta-llama-v0.5.1-win-x64-cpu-avx2.zip`** — Universal x86-64 CPU (AVX2)
+- **`octaquanta-llama-v0.5.4-win-x64-rocm-rdna234.zip`** — 9-arch AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`) with bundled ROCm runtime DLLs + built-in CPU (AVX2) fallback
+- **`octaquanta-llama-v0.5.4-win-x64-cpu-avx2.zip`** — Universal x86-64 CPU (AVX2)
 
 The launcher automatically detects your CPU, RAM, and GPU, selects the best backend (`rocm` / `cuda` / `sycl` / `cpu`), lets you pick a local `.gguf` or download any **`Qwen4-35B-A3B`** Tier 2 (`v5`) or **`Muse-Glimmer-1.5-30B`** (`e4l4`) variant directly from Hugging Face, applies tuned flags (`ODCE8_HOT_CACHE_MB=auto`, `ODCE8_AUTOTUNE=auto`, `-ub 512` for `Muse-Glimmer-1.5-30B` on Windows 16 GB WDDM, `MTP(2)` for `Qwen4`, and `-ctk/-ctv q8_0` for `qwen4_v5_qtip30` on 16 GB GPUs), starts `llama-server`, and opens the Web Chat UI in your browser.
 

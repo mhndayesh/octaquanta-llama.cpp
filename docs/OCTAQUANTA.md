@@ -115,6 +115,8 @@ Verified on `meta-models/Muse-Glimmer-1.5-30B` (27.85B Dense text LM, RX 9070 XT
 | **`muse15_qtip25`** | `9.42` (`-5.18`) | `7.2505` | `1,023.3 / 28.6` | `1,524.4 / 27.4` |
 | **`muse15_e8p12`** | **`7.96`** (`-6.64`) | `8.0740` | **`1,247.1 / 42.4`** (`+12.5%` vs Meta) | `1,850.3 / 41.9` (`+34.2%` vs Meta) |
 
+> **`T-040` / `T-041` (`v0.5.4`) Lossless Speedup Stack & Portability Fixes:** Adds per-graph `odce8_rht_cache` dedup, 1-VGPR odd-symmetric `QTIP` `reglut` (`dmode=6/7`, AutoTune `v5`, `llama_odce8_v5_*.cfg`), single-pass sliding QTIP edge decode + AVX2+FMA/NEON `vec_dot`/FWHT-256/`KT*I` MoE (`e8p12` 28t CPU `pp64` `34.96 → 39.19`, `tg16` **`0.35 → 0.70`, `2.00×`**), `32×68` Metal/SYCL tiled GEMM padding, file-scope `__constant__` QTIP half-LUT for strict `nvcc`, and `__aarch64__` guard on `vaddvq_f32`. Post-CR RX 9070 XT GPU 0: `e8p12` **`1,252.2 / 42.7`**, `s4k` `1,178.5 / 37.1`, `qtip30` `1,039.5 / 29.3` (`+3.3%` pp), `qtip_mix` `1,046.6 / 28.9`, `qtip25` `1,048.9 / 28.6` (`+3.2%` pp).
+
 ![Muse-Glimmer-1.5-30B Size & Quality vs. Meta BF16 and INT4-Q4_K](assets/muse15_quality_vs_size.png)
 
 ![octaquanta-llama.cpp Muse-Glimmer-1.5-30B Speed vs. Meta INT4-Q4_K](assets/muse15_llamacpp_speed.png)
@@ -135,12 +137,12 @@ Measured on Windows 11, driver `581.80`, `CUDA 13.1`, `llama-server`, **`32,768`
 
 ## 1-Click Prebuilt Release & Auto-Detect Launcher
 
-No compiler required on Windows — grab the latest release from **[GitHub Releases (`v0.5.1`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.5.1)**:
+No compiler required on Windows — grab the latest release from **[GitHub Releases (`v0.5.4`)](https://github.com/mhndayesh/octaquanta-llama.cpp/releases/tag/v0.5.4)**:
 
 | Asset | Target Hardware | Contents |
 | --- | --- | --- |
-| `octaquanta-llama-v0.5.1-win-x64-rocm-rdna234.zip` | 9-arch AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`) | `bin/rocm/` (with bundled ROCm runtime DLLs) + `bin/cpu/` AVX2 fallback + 1-click launcher |
-| `octaquanta-llama-v0.5.1-win-x64-cpu-avx2.zip` | Universal Windows x86-64 CPU (AVX2) | `bin/cpu/` + 1-click launcher |
+| `octaquanta-llama-v0.5.4-win-x64-rocm-rdna234.zip` | 9-arch AMD RDNA2/3/3.5/4 (`gfx1030..gfx1201`) | `bin/rocm/` (with bundled ROCm runtime DLLs) + `bin/cpu/` AVX2 fallback + 1-click launcher |
+| `octaquanta-llama-v0.5.4-win-x64-cpu-avx2.zip` | Universal Windows x86-64 CPU (AVX2) | `bin/cpu/` + 1-click launcher |
 
 1. Extract the zip anywhere.
 2. Double-click **`Start-OctaQuanta-Chat.bat`**.
